@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 use tauri::Manager;
 
 const SETTINGS_FILE: &str = "settings.json";
@@ -9,13 +8,6 @@ const SETTINGS_FILE: &str = "settings.json";
 #[derive(Debug, Serialize, Deserialize)]
 struct Settings {
     ablage_dir: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DocumentInfo {
-    pub name: String,
-    pub size: u64,
-    pub modified: u64,
 }
 
 fn settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -39,32 +31,6 @@ fn save_settings(app: &tauri::AppHandle, settings: &Settings) -> Result<(), Stri
     fs::write(&path, raw).map_err(|e| e.to_string())
 }
 
-fn ablage_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let settings = load_settings(app)?;
-    let dir = settings
-        .ablage_dir
-        .ok_or_else(|| "Kein Ablageordner gewählt.".to_string())?;
-    Ok(PathBuf::from(dir))
-}
-
-fn document_info(path: &Path) -> Result<DocumentInfo, String> {
-    let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
-    let modified = metadata
-        .modified()
-        .map_err(|e| e.to_string())?
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs();
-    Ok(DocumentInfo {
-        name: path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default(),
-        size: metadata.len(),
-        modified,
-    })
-}
-
 pub fn set_ablage_dir(app: &tauri::AppHandle, dir: &str) -> Result<(), String> {
     if !Path::new(dir).is_dir() {
         return Err(format!("Ablageordner existiert nicht: {dir}"));
@@ -79,7 +45,18 @@ pub fn get_ablage_dir(app: &tauri::AppHandle) -> Result<String, String> {
     Ok(settings.ablage_dir.unwrap_or_default())
 }
 
-pub fn import_file(app: &tauri::AppHandle, source: &str) -> Result<DocumentInfo, String> {
+fn ablage_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let settings = load_settings(app)?;
+    let dir = settings
+        .ablage_dir
+        .ok_or_else(|| "Kein Ablageordner gewählt.".to_string())?;
+    Ok(PathBuf::from(dir))
+}
+
+pub fn import_file(
+    app: &tauri::AppHandle,
+    source: &str,
+) -> Result<crate::db::DocumentInfo, String> {
     let src = Path::new(source);
     if !src.is_file() {
         return Err(format!("Datei existiert nicht: {source}"));
@@ -96,19 +73,6 @@ pub fn import_file(app: &tauri::AppHandle, source: &str) -> Result<DocumentInfo,
         ));
     }
     fs::copy(src, &dest).map_err(|e| e.to_string())?;
-    document_info(&dest)
-}
-
-pub fn list_documents(app: &tauri::AppHandle) -> Result<Vec<DocumentInfo>, String> {
-    let dir = ablage_dir(app)?;
-    let mut docs = Vec::new();
-    for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        if path.is_file() {
-            docs.push(document_info(&path)?);
-        }
-    }
-    docs.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(docs)
+    let conn = crate::db::open(&crate::db::db_path(app)?)?;
+    crate::db::index_file(&conn, &dest)
 }

@@ -1,3 +1,5 @@
+mod db;
+mod ocr;
 mod storage;
 
 #[tauri::command]
@@ -11,13 +13,20 @@ fn get_ablage_dir(app: tauri::AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn import_file(app: tauri::AppHandle, source: String) -> Result<storage::DocumentInfo, String> {
+fn import_file(app: tauri::AppHandle, source: String) -> Result<db::DocumentInfo, String> {
     storage::import_file(&app, &source)
 }
 
 #[tauri::command]
-fn list_documents(app: tauri::AppHandle) -> Result<Vec<storage::DocumentInfo>, String> {
-    storage::list_documents(&app)
+fn list_documents(app: tauri::AppHandle) -> Result<Vec<db::DocumentInfo>, String> {
+    let conn = db::open(&db::db_path(&app)?)?;
+    db::list(&conn)
+}
+
+#[tauri::command]
+fn search_documents(app: tauri::AppHandle, query: String) -> Result<Vec<db::DocumentInfo>, String> {
+    let conn = db::open(&db::db_path(&app)?)?;
+    db::search(&conn, &query)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -28,7 +37,8 @@ pub fn run() {
             set_ablage_dir,
             get_ablage_dir,
             import_file,
-            list_documents
+            list_documents,
+            search_documents
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gideon's LokDok");
