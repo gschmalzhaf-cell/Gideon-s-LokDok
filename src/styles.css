@@ -1666,6 +1666,42 @@ select:focus-visible {
   flex-shrink: 0;
 }
 
+.ocr-setup-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 24px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
+.ocr-setup-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ocr-setup-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.settings-section-title {
+  margin: 6px 0 -8px;
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+}
+
 .update-release-card {
   background: var(--bg-surface);
   border: 1px solid var(--accent-border);

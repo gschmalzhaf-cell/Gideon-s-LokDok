@@ -201,9 +201,71 @@ fn open_release_page(url: String) -> Result<(), String> {
     updater::open_release_page(&url)
 }
 
+#[tauri::command]
+async fn get_ocr_status(app: tauri::AppHandle) -> Result<ocr::OcrStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || ocr::get_status(Some(&app)))
+        .await
+        .map_err(|e| format!("OCR-Statusprüfung abgebrochen: {e}"))
+}
+
+#[tauri::command]
+async fn setup_tesseract_ocr(app: tauri::AppHandle) -> Result<ocr::OcrStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || ocr::setup_tesseract(&app))
+        .await
+        .map_err(|e| format!("OCR-Einrichtung abgebrochen: {e}"))?
+}
+
+#[tauri::command]
+fn get_auto_install_ocr(app: tauri::AppHandle) -> Result<bool, String> {
+    storage::get_auto_install_ocr(&app)
+}
+
+#[tauri::command]
+fn set_auto_install_ocr(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    storage::set_auto_install_ocr(&app, enabled)
+}
+
+#[tauri::command]
+async fn reprocess_failed_ocr(app: tauri::AppHandle) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db::db_path(&app)?)?;
+        let paths = db::failed_ocr_paths(&conn)?;
+        let mut updated = 0usize;
+        for path_str in paths {
+            let p = std::path::Path::new(&path_str);
+            if !p.is_file() {
+                continue;
+            }
+            if let Ok(info) = db::index_file(&conn, p) {
+                if info.ocr_status == "erledigt" {
+                    if let Ok(text) = db::text_of(&conn, &path_str) {
+                        let _ = db::enqueue_ai_tasks(&conn, &path_str, &text);
+                    }
+                    updated += 1;
+                }
+            }
+        }
+        logging::append(
+            &app,
+            "INFO",
+            &format!("Fehlgeschlagene OCR-Bilder nachverarbeitet: {updated}"),
+        );
+        Ok(updated)
+    })
+    .await
+    .map_err(|e| format!("Nachverarbeitung abgebrochen: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use tauri::Manager;
     tauri::Builder::default()
+        .setup(|app| {
+            if let Ok(dir) = app.path().app_data_dir() {
+                ocr::init_managed_root(dir);
+            }
+            Ok(())
+        })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             set_ablage_dir,
@@ -227,7 +289,12 @@ pub fn run() {
             set_auto_check_updates,
             check_for_update,
             download_and_install_update,
-            open_release_page
+            open_release_page,
+            get_ocr_status,
+            setup_tesseract_ocr,
+            get_auto_install_ocr,
+            set_auto_install_ocr,
+            reprocess_failed_ocr
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gideon's LokDok");

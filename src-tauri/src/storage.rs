@@ -5,7 +5,7 @@ use tauri::Manager;
 
 const SETTINGS_FILE: &str = "settings.json";
 
-fn default_auto_check_updates() -> bool {
+fn default_true() -> bool {
     true
 }
 
@@ -14,8 +14,10 @@ struct Settings {
     ablage_dir: Option<String>,
     #[serde(default)]
     mistral_api_key: Option<String>,
-    #[serde(default = "default_auto_check_updates")]
+    #[serde(default = "default_true")]
     auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    auto_install_ocr: bool,
 }
 
 fn settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -31,6 +33,7 @@ fn load_settings(app: &tauri::AppHandle) -> Result<Settings, String> {
             ablage_dir: None,
             mistral_api_key: None,
             auto_check_updates: true,
+            auto_install_ocr: true,
         });
     }
     let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -81,6 +84,17 @@ pub fn get_auto_check_updates(app: &tauri::AppHandle) -> Result<bool, String> {
 pub fn set_auto_check_updates(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
     let mut settings = load_settings(app)?;
     settings.auto_check_updates = enabled;
+    save_settings(app, &settings)
+}
+
+pub fn get_auto_install_ocr(app: &tauri::AppHandle) -> Result<bool, String> {
+    let settings = load_settings(app)?;
+    Ok(settings.auto_install_ocr)
+}
+
+pub fn set_auto_install_ocr(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = load_settings(app)?;
+    settings.auto_install_ocr = enabled;
     save_settings(app, &settings)
 }
 
