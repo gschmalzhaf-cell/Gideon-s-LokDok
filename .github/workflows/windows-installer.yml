@@ -21,8 +21,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Windows-Setup.exe (NSIS) bauen
-        working-directory: src-tauri
-        run: cargo tauri build --bundles nsis
+        run: pnpm tauri build --bundles nsis
       - uses: actions/upload-artifact@v7
         with:
           name: lokdok-windows-installer
