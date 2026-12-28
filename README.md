@@ -21,8 +21,10 @@ selbstbestimmter Ablage und ohne Cloud-Zwang.
 
 ## Status
 
-Phase 2 (in Arbeit): Projektgerüst mit Rust + Tauri 2 + Preact, Basis-Import und
-selbstbestimmte Ablage sind angelegt.
+Phase 3 (in Arbeit): OCR mit Tesseract (Bilder, Deutsch+Englisch), SQLite-Index
+mit FTS5-Volltextsuche. OCR benötigt die Tesseract-Binary auf dem System;
+der Windows-Installer kümmert sich später darum (Phase 5). PDF-Textextraktion
+ist noch offen.
 
 ## Entwicklung
 

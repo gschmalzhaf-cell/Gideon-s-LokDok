@@ -130,6 +130,7 @@ Phase 2 (Projektgerüst, Basis-Import und Ablage).
 
 1. **Phase 1 (erledigt)**: Konzept und Dokumentation, Technologieentscheidungen.
 2. **Phase 2 (in Arbeit)**: Projektgerüst (Rust + Tauri + Preact), Basis-Import und Ablage.
-3. **Phase 3**: OCR (Tesseract), Index und Volltextsuche.
+3. **Phase 3 (in Arbeit)**: OCR (Tesseract, Bilder), SQLite-Index (FTS5) und Volltextsuche.
+   Offen: Textextraktion aus PDFs.
 4. **Phase 4**: Mistral-Anbindung mit Offline-Queue.
 5. **Phase 5**: Diagnosefunktion, PDF/A-Export, automatisierte Tests, Windows-Installer (NSIS).
