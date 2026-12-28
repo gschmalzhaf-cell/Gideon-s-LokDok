@@ -46,6 +46,13 @@ export function formatReportTimestamp(raw: string): string {
   return raw || "Gerade eben";
 }
 
+export function formatIsoDate(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return dateTimeFormatter.format(date);
+}
+
 export function folderBasename(dirPath: string): string {
   if (!dirPath) return "";
   const cleaned = dirPath.replace(/[\\/]+$/, "");

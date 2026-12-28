@@ -5,11 +5,17 @@ use tauri::Manager;
 
 const SETTINGS_FILE: &str = "settings.json";
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Settings {
     ablage_dir: Option<String>,
     #[serde(default)]
     mistral_api_key: Option<String>,
+    #[serde(default = "default_auto_check_updates")]
+    auto_check_updates: bool,
 }
 
 fn settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -24,6 +30,7 @@ fn load_settings(app: &tauri::AppHandle) -> Result<Settings, String> {
         return Ok(Settings {
             ablage_dir: None,
             mistral_api_key: None,
+            auto_check_updates: true,
         });
     }
     let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -64,6 +71,17 @@ pub fn set_mistral_api_key(app: &tauri::AppHandle, key: &str) -> Result<(), Stri
 pub fn get_mistral_api_key(app: &tauri::AppHandle) -> Result<Option<String>, String> {
     let settings = load_settings(app)?;
     Ok(settings.mistral_api_key)
+}
+
+pub fn get_auto_check_updates(app: &tauri::AppHandle) -> Result<bool, String> {
+    let settings = load_settings(app)?;
+    Ok(settings.auto_check_updates)
+}
+
+pub fn set_auto_check_updates(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = load_settings(app)?;
+    settings.auto_check_updates = enabled;
+    save_settings(app, &settings)
 }
 
 pub fn ablage_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {

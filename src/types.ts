@@ -32,7 +32,26 @@ export type SyncResult = {
   failed: number;
 };
 
-export type NavTab = "documents" | "ai" | "diagnostics";
+export type UpdateInfo = {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_title: string;
+  release_notes: string;
+  release_url: string;
+  installer_name: string | null;
+  installer_url: string | null;
+  installer_size: number | null;
+  published_at: string | null;
+};
+
+export type UpdateProgress = {
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+};
+
+export type NavTab = "documents" | "ai" | "diagnostics" | "updates";
 export type KindFilter = "alle" | "bild" | "text" | "pdf";
 export type SortOption = "name" | "modified_desc" | "size_desc";
 
