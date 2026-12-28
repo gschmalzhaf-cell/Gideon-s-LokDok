@@ -21,4 +21,19 @@ selbstbestimmter Ablage und ohne Cloud-Zwang.
 
 ## Status
 
-Planungsphase – Konzept und Dokumentation, noch keine Implementierung.
+Phase 2 (in Arbeit): Projektgerüst mit Rust + Tauri 2 + Preact, Basis-Import und
+selbstbestimmte Ablage sind angelegt.
+
+## Entwicklung
+
+Voraussetzungen: Rust ≥ 1.90, Node.js ≥ 22, pnpm.
+
+```bash
+pnpm install          # Frontend-Dependencies
+pnpm dev              # Frontend-Dev-Server
+cargo tauri dev       # Desktop-App starten (im Verzeichnis src-tauri)
+pnpm build            # Frontend-Build
+cargo check           # Rust-Check (im Verzeichnis src-tauri)
+```
+
+Die Windows-Setup.exe wird später mit `tauri build` (NSIS-Bundling) erzeugt.
