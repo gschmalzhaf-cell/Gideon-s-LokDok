@@ -8,6 +8,8 @@ const SETTINGS_FILE: &str = "settings.json";
 #[derive(Debug, Serialize, Deserialize)]
 struct Settings {
     ablage_dir: Option<String>,
+    #[serde(default)]
+    mistral_api_key: Option<String>,
 }
 
 fn settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -19,7 +21,10 @@ fn settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 fn load_settings(app: &tauri::AppHandle) -> Result<Settings, String> {
     let path = settings_path(app)?;
     if !path.exists() {
-        return Ok(Settings { ablage_dir: None });
+        return Ok(Settings {
+            ablage_dir: None,
+            mistral_api_key: None,
+        });
     }
     let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     serde_json::from_str(&raw).map_err(|e| e.to_string())
@@ -43,6 +48,22 @@ pub fn set_ablage_dir(app: &tauri::AppHandle, dir: &str) -> Result<(), String> {
 pub fn get_ablage_dir(app: &tauri::AppHandle) -> Result<String, String> {
     let settings = load_settings(app)?;
     Ok(settings.ablage_dir.unwrap_or_default())
+}
+
+pub fn set_mistral_api_key(app: &tauri::AppHandle, key: &str) -> Result<(), String> {
+    let mut settings = load_settings(app)?;
+    let trimmed = key.trim();
+    settings.mistral_api_key = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    };
+    save_settings(app, &settings)
+}
+
+pub fn get_mistral_api_key(app: &tauri::AppHandle) -> Result<Option<String>, String> {
+    let settings = load_settings(app)?;
+    Ok(settings.mistral_api_key)
 }
 
 fn ablage_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -74,5 +95,10 @@ pub fn import_file(
     }
     fs::copy(src, &dest).map_err(|e| e.to_string())?;
     let conn = crate::db::open(&crate::db::db_path(app)?)?;
-    crate::db::index_file(&conn, &dest)
+    let info = crate::db::index_file(&conn, &dest)?;
+    let path_str = dest.to_string_lossy().to_string();
+    if let Ok(text) = crate::db::text_of(&conn, &path_str) {
+        let _ = crate::db::enqueue_ai_tasks(&conn, &path_str, &text);
+    }
+    Ok(info)
 }

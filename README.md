@@ -21,10 +21,11 @@ selbstbestimmter Ablage und ohne Cloud-Zwang.
 
 ## Status
 
-Phase 3 (in Arbeit): OCR mit Tesseract (Bilder, Deutsch+Englisch), SQLite-Index
-mit FTS5-Volltextsuche. OCR benötigt die Tesseract-Binary auf dem System;
-der Windows-Installer kümmert sich später darum (Phase 5). PDF-Textextraktion
-ist noch offen.
+Phase 4 (in Arbeit): Mistral-KI-Anbindung mit persistenter Offline-Queue
+(Tags und Zusammenfassungen via `mistral-medium-latest`). Ausstehende Aufgaben
+werden bei fehlender Internetverbindung gespeichert und über „KI-Queue
+verarbeiten" später nachgeholt. Der API-Schlüssel wird lokal in `settings.json`
+abgelegt (zusätzliche Härtung, z. B. Windows DPAPI, ist für Phase 5 geplant).
 
 ## Entwicklung
 

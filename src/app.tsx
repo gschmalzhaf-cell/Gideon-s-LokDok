@@ -8,6 +8,15 @@ type DocumentInfo = {
   modified: number;
   kind: string;
   ocr_status: string;
+  tags: string;
+  summary: string;
+};
+
+type AiStatus = {
+  has_key: boolean;
+  pending: number;
+  done: number;
+  failed: number;
 };
 
 export function App() {
@@ -15,8 +24,24 @@ export function App() {
   const [documents, setDocuments] = useState<DocumentInfo[]>([]);
   const [query, setQuery] = useState("");
   const [showResults, setShowResults] = useState(false);
+  const [apiKey, setApiKey] = useState("");
+  const [aiStatus, setAiStatus] = useState<AiStatus>({
+    has_key: false,
+    pending: 0,
+    done: 0,
+    failed: 0,
+  });
+  const [aiMessage, setAiMessage] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+
+  const refreshAiStatus = useCallback(async () => {
+    try {
+      setAiStatus(await invoke<AiStatus>("get_ai_status"));
+    } catch {
+      // Status ist optional, Fehler werden nicht blockierend angezeigt.
+    }
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -29,7 +54,8 @@ export function App() {
     } catch (e) {
       setError(String(e));
     }
-  }, []);
+    await refreshAiStatus();
+  }, [refreshAiStatus]);
 
   useEffect(() => {
     void refresh();
@@ -94,6 +120,33 @@ export function App() {
     void refresh();
   };
 
+  const saveApiKey = async () => {
+    setBusy(true);
+    try {
+      await invoke("set_mistral_api_key", { key: apiKey });
+      setApiKey("");
+      setAiMessage("API-Schlüssel lokal gespeichert.");
+      await refreshAiStatus();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const processQueue = async () => {
+    setBusy(true);
+    try {
+      const message = await invoke<string>("process_ai_queue");
+      setAiMessage(message);
+      await refresh();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <main class="container">
       <h1>Gideon's LokDok</h1>
@@ -126,6 +179,27 @@ export function App() {
           )}
         </form>
       </section>
+      <section>
+        <h2>Mistral KI</h2>
+        <input
+          type="password"
+          value={apiKey}
+          onInput={(e) => setApiKey(e.currentTarget.value)}
+          placeholder="Mistral API-Schlüssel"
+        />{" "}
+        <button onClick={saveApiKey} disabled={busy || !apiKey}>
+          Schlüssel speichern
+        </button>{" "}
+        <button onClick={processQueue} disabled={busy}>
+          KI-Queue verarbeiten
+        </button>
+        <p>
+          Queue: {aiStatus.pending} ausstehend, {aiStatus.done} erledigt,{" "}
+          {aiStatus.failed} fehlgeschlagen
+          {!aiStatus.has_key && " – kein API-Schlüssel hinterlegt"}
+        </p>
+        {aiMessage && <p>{aiMessage}</p>}
+      </section>
       {error && <p class="error">{error}</p>}
       <section>
         <h2>
@@ -135,6 +209,8 @@ export function App() {
           {documents.map((doc) => (
             <li key={doc.name}>
               {doc.name} [{doc.kind}, {doc.ocr_status}] ({doc.size} Bytes)
+              {doc.tags && <div>Tags: {doc.tags}</div>}
+              {doc.summary && <div>{doc.summary}</div>}
             </li>
           ))}
         </ul>
