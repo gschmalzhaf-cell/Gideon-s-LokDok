@@ -271,6 +271,26 @@ export function ShieldIcon(props: IconProps) {
   );
 }
 
+export function ArrowUpCircleIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="m8.5 12 3.5-3.5L15.5 12" />
+      <path d="M12 16V8.5" />
+    </Svg>
+  );
+}
+
+export function ExternalLinkIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M14 4h6v6" />
+      <path d="M10 14 20 4" />
+      <path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" />
+    </Svg>
+  );
+}
+
 export function DocumentKindIcon({
   kind,
   size = 18,

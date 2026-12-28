@@ -5,6 +5,7 @@ mod logging;
 mod ocr;
 mod pdf;
 mod storage;
+mod updater;
 
 use std::fs;
 
@@ -160,6 +161,46 @@ fn sync_ablage_dir(app: tauri::AppHandle) -> Result<storage::SyncResult, String>
     storage::sync_ablage_dir(&app)
 }
 
+#[tauri::command]
+fn get_app_version() -> String {
+    updater::CURRENT_VERSION.to_string()
+}
+
+#[tauri::command]
+fn get_auto_check_updates(app: tauri::AppHandle) -> Result<bool, String> {
+    storage::get_auto_check_updates(&app)
+}
+
+#[tauri::command]
+fn set_auto_check_updates(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    storage::set_auto_check_updates(&app, enabled)
+}
+
+#[tauri::command]
+async fn check_for_update() -> Result<updater::UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(updater::check_for_update)
+        .await
+        .map_err(|e| format!("Update-Prüfung abgebrochen: {e}"))?
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: tauri::AppHandle,
+    url: String,
+    file_name: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        updater::download_and_install(&app, &url, &file_name)
+    })
+    .await
+    .map_err(|e| format!("Update-Download abgebrochen: {e}"))?
+}
+
+#[tauri::command]
+fn open_release_page(url: String) -> Result<(), String> {
+    updater::open_release_page(&url)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -180,7 +221,13 @@ pub fn run() {
             update_document_tags,
             remove_document_from_index,
             retry_failed_ai_tasks,
-            sync_ablage_dir
+            sync_ablage_dir,
+            get_app_version,
+            get_auto_check_updates,
+            set_auto_check_updates,
+            check_for_update,
+            download_and_install_update,
+            open_release_page
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gideon's LokDok");

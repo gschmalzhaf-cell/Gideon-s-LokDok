@@ -21,11 +21,12 @@ selbstbestimmter Ablage und ohne Cloud-Zwang.
 
 ## Status
 
-Version `0.2.0`: Überarbeitete, benutzerfreundliche Desktop-Oberfläche (Sidebar-Navigation,
+Version `0.3.0`: Integrierte Update-Funktion über GitHub Releases (optionaler automatischer
+Check beim Start, Release-Notizen, Fortschrittsanzeige, Download und direkter Start des
+Windows-Installers) sowie überarbeitete Desktop-Oberfläche (Sidebar-Navigation,
 Live-Volltextsuche mit Typ-/Tag-Filtern und Sortierung, Drag & Drop sowie Mehrfach-Import,
 Ordner-Synchronisierung, Detail-Inspektor mit Volltextvorschau und Tag-Bearbeitung,
-Mistral-KI-Warteschlange inkl. erneutem Einreihen fehlgeschlagener Aufgaben sowie
-Diagnose-Ansicht mit Handlungshinweisen). KI-Modell: `mistral-large-4`.
+Mistral-KI-Warteschlange und Diagnose-Ansicht). KI-Modell: `mistral-large-4`.
 Der Windows-Installer-Build (NSIS) läuft über den Workflow `windows-installer`
 (manuell oder automatisch bei Tags `v*` mit direktem Upload zum GitHub Release).
 

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
@@ -6,6 +7,8 @@ import type {
   DiagnoseReport,
   DocumentInfo,
   SyncResult,
+  UpdateInfo,
+  UpdateProgress,
 } from "./types";
 
 declare global {
@@ -112,6 +115,8 @@ let demoAi: AiStatus = {
   done: 8,
   failed: 1,
 };
+
+let demoAutoCheckUpdates = true;
 
 export const api = {
   async getAblageDir(): Promise<string> {
@@ -337,6 +342,115 @@ export const api = {
     if (typeof target !== "string") return null;
     await invoke("save_diagnostics_report", { target });
     return target;
+  },
+
+  async getAppVersion(): Promise<string> {
+    if (isDemoMode()) return "0.3.0";
+    try {
+      return await invoke<string>("get_app_version");
+    } catch {
+      return "0.3.0";
+    }
+  },
+
+  async getAutoCheckUpdates(): Promise<boolean> {
+    if (isDemoMode()) return demoAutoCheckUpdates;
+    try {
+      return await invoke<boolean>("get_auto_check_updates");
+    } catch {
+      return true;
+    }
+  },
+
+  async setAutoCheckUpdates(enabled: boolean): Promise<void> {
+    if (isDemoMode()) {
+      demoAutoCheckUpdates = enabled;
+      return;
+    }
+    await invoke("set_auto_check_updates", { enabled });
+  },
+
+  async checkForUpdate(): Promise<UpdateInfo> {
+    if (isDemoMode()) {
+      const simulateAvailable = demoModeParam() === "update";
+      return simulateAvailable
+        ? {
+            current_version: "0.3.0",
+            latest_version: "0.4.0",
+            update_available: true,
+            release_title: "Gideon's LokDok v0.4.0 – PDF-Textextraktion & Vorschau",
+            release_notes:
+              "## Neu in v0.4.0\n- Volltextextraktion für digitale PDFs\n- Direkte Bildvorschau im Detail-Inspektor\n- Verbesserte Suchtreffer-Hervorhebung",
+            release_url:
+              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/tag/v0.4.0",
+            installer_name: "LokDok_0.4.0_x64-setup.exe",
+            installer_url:
+              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/download/v0.4.0/LokDok_0.4.0_x64-setup.exe",
+            installer_size: 5_480_200,
+            published_at: "2026-12-28T22:00:00Z",
+          }
+        : {
+            current_version: "0.3.0",
+            latest_version: "0.3.0",
+            update_available: false,
+            release_title: "Gideon's LokDok v0.3.0 – Integrierte Update-Funktion",
+            release_notes: "Du verwendest bereits die neueste Version.",
+            release_url:
+              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/tag/v0.3.0",
+            installer_name: "LokDok_0.3.0_x64-setup.exe",
+            installer_url:
+              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/download/v0.3.0/LokDok_0.3.0_x64-setup.exe",
+            installer_size: 5_246_140,
+            published_at: "2026-12-28T22:00:00Z",
+          };
+    }
+    return invoke<UpdateInfo>("check_for_update");
+  },
+
+  async downloadAndInstallUpdate(
+    url: string,
+    fileName: string,
+    onDemoProgress?: (p: UpdateProgress) => void
+  ): Promise<string> {
+    if (isDemoMode()) {
+      const total = 5_480_200;
+      for (const pct of [15, 45, 78, 100]) {
+        onDemoProgress?.({
+          downloaded: Math.round((total * pct) / 100),
+          total,
+          percent: pct,
+        });
+        await new Promise((r) => window.setTimeout(r, 120));
+      }
+      return "Installer wurde gestartet (Demo-Modus).";
+    }
+    return invoke<string>("download_and_install_update", {
+      url,
+      fileName,
+    });
+  },
+
+  async openReleasePage(url: string): Promise<void> {
+    if (isDemoMode()) {
+      window.open(url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    await invoke("open_release_page", { url });
+  },
+
+  async listenUpdateProgress(
+    handler: (progress: UpdateProgress) => void
+  ): Promise<() => void> {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    try {
+      return await listen<UpdateProgress>("update-download-progress", (event) => {
+        handler(event.payload);
+      });
+    } catch {
+      return () => {};
+    }
   },
 
   async listenDragDrop(handlers: {

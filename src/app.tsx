@@ -5,6 +5,7 @@ import {
   folderBasename,
   formatBytes,
   formatDateTime,
+  formatIsoDate,
   formatReportTimestamp,
   formatShortDate,
   kindLabel,
@@ -14,11 +15,13 @@ import {
 import {
   ActivityIcon,
   AlertCircleIcon,
+  ArrowUpCircleIcon,
   CheckCircleIcon,
   ClockIcon,
   CopyIcon,
   DocumentKindIcon,
   DownloadIcon,
+  ExternalLinkIcon,
   EyeIcon,
   EyeOffIcon,
   FolderIcon,
@@ -43,11 +46,12 @@ import type {
   SortOption,
   ToastItem,
   ToastTone,
+  UpdateInfo,
+  UpdateProgress,
 } from "./types";
 
-const APP_VERSION = "0.2.0";
-
 export function App() {
+  const [appVersion, setAppVersion] = useState("0.3.0");
   const [activeTab, setActiveTab] = useState<NavTab>("documents");
   const [ablageDir, setAblageDir] = useState("");
   const [documents, setDocuments] = useState<DocumentInfo[]>([]);
@@ -74,6 +78,13 @@ export function App() {
   const [aiMessage, setAiMessage] = useState("");
 
   const [report, setReport] = useState<DiagnoseReport | null>(null);
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateError, setUpdateError] = useState("");
+  const [updateCheckedAt, setUpdateCheckedAt] = useState<number | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -117,6 +128,73 @@ export function App() {
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  const checkForUpdates = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setBusyAction("update-check");
+      }
+      try {
+        const info = await api.checkForUpdate();
+        setUpdateInfo(info);
+        setUpdateError("");
+        setUpdateCheckedAt(Math.floor(Date.now() / 1000));
+        if (!silent) {
+          if (info.update_available) {
+            pushToast("info", `Neue Version v${info.latest_version} verfügbar.`);
+          } else {
+            pushToast("success", `Gideon's LokDok v${info.current_version} ist aktuell.`);
+          }
+        }
+      } catch (e) {
+        const message = String(e);
+        if (!silent) {
+          setUpdateError(message);
+          pushToast("error", message);
+        }
+      } finally {
+        if (!silent) {
+          setBusyAction(null);
+        }
+      }
+    },
+    [pushToast]
+  );
+
+  // Load app version, update preference, and perform silent background update check if enabled
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      const [ver, autoCheck] = await Promise.all([
+        api.getAppVersion(),
+        api.getAutoCheckUpdates(),
+      ]);
+      if (!active) return;
+      setAppVersion(ver);
+      setAutoCheckUpdates(autoCheck);
+      if (autoCheck) {
+        void checkForUpdates(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [checkForUpdates]);
+
+  // Listen for streaming update installer download progress
+  useEffect(() => {
+    let cleanup: (() => void) | null = null;
+    void api
+      .listenUpdateProgress((progress) => {
+        setUpdateProgress(progress);
+      })
+      .then((unlisten) => {
+        cleanup = unlisten;
+      });
+    return () => {
+      cleanup?.();
+    };
+  }, []);
 
   // Live debounced full-text search
   useEffect(() => {
@@ -577,6 +655,57 @@ export function App() {
     }
   };
 
+  const handleToggleAutoCheck = async () => {
+    const next = !autoCheckUpdates;
+    setAutoCheckUpdates(next);
+    try {
+      await api.setAutoCheckUpdates(next);
+      pushToast(
+        "info",
+        next
+          ? "Automatische Update-Prüfung beim Start aktiviert."
+          : "Automatische Update-Prüfung beim Start deaktiviert."
+      );
+    } catch (e) {
+      setAutoCheckUpdates(!next);
+      pushToast("error", String(e));
+    }
+  };
+
+  const handleDownloadAndInstall = async () => {
+    if (!updateInfo?.installer_url || !updateInfo?.installer_name) {
+      pushToast("error", "Für dieses Release wurde kein Windows-Installer gefunden.");
+      return;
+    }
+    setBusyAction("update-install");
+    setUpdateProgress({
+      downloaded: 0,
+      total: updateInfo.installer_size,
+      percent: 0,
+    });
+    try {
+      const msg = await api.downloadAndInstallUpdate(
+        updateInfo.installer_url,
+        updateInfo.installer_name,
+        (p) => setUpdateProgress(p)
+      );
+      pushToast("success", msg);
+    } catch (e) {
+      pushToast("error", String(e));
+      setUpdateProgress(null);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleOpenReleasePage = async (url: string) => {
+    try {
+      await api.openReleasePage(url);
+    } catch (e) {
+      pushToast("error", String(e));
+    }
+  };
+
   const isBusy = busyAction !== null;
   const diagFailedCount = report ? report.checks.filter((c) => !c.ok).length : 0;
 
@@ -592,7 +721,7 @@ export function App() {
             <div class="brand-title">Gideon's LokDok</div>
             <div class="brand-sub">
               <span>Lokal &amp; privat</span>
-              <span class="version-pill">v{APP_VERSION}</span>
+              <span class="version-pill">v{appVersion}</span>
             </div>
           </div>
         </div>
@@ -657,6 +786,29 @@ export function App() {
             {report && (
               <span class={`nav-badge ${diagFailedCount === 0 ? "ok" : "warn"}`}>
                 {diagFailedCount === 0 ? "OK" : diagFailedCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            id="nav-updates"
+            type="button"
+            class={`nav-item ${activeTab === "updates" ? "active" : ""}`}
+            onClick={() => {
+              setActiveTab("updates");
+              if (!updateInfo && !updateError && busyAction !== "update-check") {
+                void checkForUpdates(false);
+              }
+            }}
+          >
+            <ArrowUpCircleIcon size={17} />
+            <span class="nav-item-label">Updates</span>
+            {updateInfo?.update_available && (
+              <span
+                class="nav-badge ok"
+                title={`Version v${updateInfo.latest_version} verfügbar`}
+              >
+                Neu
               </span>
             )}
           </button>
@@ -761,6 +913,39 @@ export function App() {
 
       {/* Main Content */}
       <main class="main-area">
+        {updateInfo?.update_available &&
+          !updateBannerDismissed &&
+          activeTab !== "updates" && (
+            <div class="update-top-banner" role="status">
+              <div class="update-top-banner-main">
+                <ArrowUpCircleIcon size={16} />
+                <span>
+                  <strong>Update verfügbar:</strong> Gideon's LokDok v
+                  {updateInfo.latest_version} steht zum Download bereit.
+                </span>
+              </div>
+              <div class="update-top-banner-actions">
+                <button
+                  id="btn-banner-open-updates"
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  onClick={() => setActiveTab("updates")}
+                >
+                  Details &amp; Installieren
+                </button>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  onClick={() => setUpdateBannerDismissed(true)}
+                  title="Hinweis ausblenden"
+                  aria-label="Update-Hinweis ausblenden"
+                >
+                  <XIcon size={14} />
+                </button>
+              </div>
+            </div>
+          )}
+
         {activeTab === "documents" && (
           <>
             {!ablageDir ? (
@@ -1571,6 +1756,204 @@ export function App() {
                   <p class="panel-desc">Systemprüfung wird ausgeführt…</p>
                 </div>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* Updates View */}
+        {activeTab === "updates" && (
+          <div class="page-scroll">
+            <div class="page-inner">
+              <header class="page-header">
+                <div>
+                  <h1>Programm-Updates</h1>
+                  <p>
+                    Aktuell installiert: <strong>v{appVersion}</strong>. Updates werden
+                    direkt über offizielle GitHub Releases bereitgestellt.
+                  </p>
+                </div>
+                <div class="page-header-actions">
+                  <button
+                    id="btn-check-updates"
+                    type="button"
+                    class="btn btn-primary"
+                    onClick={() => void checkForUpdates(false)}
+                    disabled={isBusy}
+                  >
+                    {busyAction === "update-check" ? (
+                      <span class="spinner" />
+                    ) : (
+                      <RefreshIcon size={15} />
+                    )}
+                    <span>Nach Updates suchen</span>
+                  </button>
+                </div>
+              </header>
+
+              {updateError && (
+                <div class="health-banner warn">
+                  <div class="health-banner-main">
+                    <AlertCircleIcon size={22} />
+                    <div>
+                      <div class="health-banner-title">
+                        Update-Prüfung derzeit nicht möglich
+                      </div>
+                      <div class="health-banner-sub">{updateError}</div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {updateInfo?.update_available ? (
+                <section class="update-release-card">
+                  <div class="panel-card-head">
+                    <div class="update-version-row">
+                      <span class="status-pill ok">Neu verfügbar</span>
+                      <h2>{updateInfo.release_title}</h2>
+                    </div>
+                    <span class="version-pill">
+                      v{updateInfo.current_version} → v{updateInfo.latest_version}
+                    </span>
+                  </div>
+
+                  <div class="update-meta-row">
+                    {updateInfo.published_at && (
+                      <span>Veröffentlicht: {formatIsoDate(updateInfo.published_at)}</span>
+                    )}
+                    {updateInfo.installer_name && (
+                      <>
+                        <span class="meta-dot" />
+                        <span>{updateInfo.installer_name}</span>
+                      </>
+                    )}
+                    {updateInfo.installer_size && (
+                      <>
+                        <span class="meta-dot" />
+                        <span>{formatBytes(updateInfo.installer_size)}</span>
+                      </>
+                    )}
+                  </div>
+
+                  {updateInfo.release_notes && (
+                    <div class="release-notes-box">{updateInfo.release_notes}</div>
+                  )}
+
+                  {updateProgress && (
+                    <div class="update-progress-wrap" role="progressbar" aria-valuenow={updateProgress.percent ?? undefined} aria-valuemin={0} aria-valuemax={100}>
+                      <div class="update-progress-meta">
+                        <span>
+                          {updateProgress.percent === 100
+                            ? "Download abgeschlossen – Installer wird gestartet…"
+                            : "Installer wird heruntergeladen…"}
+                        </span>
+                        <span>
+                          {updateProgress.percent !== null ? `${updateProgress.percent} % · ` : ""}
+                          {formatBytes(updateProgress.downloaded)}
+                          {updateProgress.total ? ` / ${formatBytes(updateProgress.total)}` : ""}
+                        </span>
+                      </div>
+                      <div class="progress-track">
+                        <div
+                          class="progress-fill"
+                          style={{ width: `${updateProgress.percent ?? 15}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div class="update-actions-row">
+                    {updateInfo.installer_url && updateInfo.installer_name ? (
+                      <button
+                        id="btn-install-update"
+                        type="button"
+                        class="btn btn-primary"
+                        onClick={handleDownloadAndInstall}
+                        disabled={isBusy}
+                      >
+                        {busyAction === "update-install" ? (
+                          <span class="spinner" />
+                        ) : (
+                          <DownloadIcon size={16} />
+                        )}
+                        <span>Herunterladen &amp; installieren</span>
+                      </button>
+                    ) : (
+                      <span class="muted-hint">
+                        Für dieses Release wird der Windows-Installer ggf. noch erstellt.
+                      </span>
+                    )}
+
+                    <button
+                      id="btn-open-release-github"
+                      type="button"
+                      class="btn"
+                      onClick={() => void handleOpenReleasePage(updateInfo.release_url)}
+                      disabled={isBusy}
+                    >
+                      <ExternalLinkIcon size={15} />
+                      <span>Release auf GitHub öffnen</span>
+                    </button>
+                  </div>
+                </section>
+              ) : updateInfo ? (
+                <div class="health-banner ok">
+                  <div class="health-banner-main">
+                    <CheckCircleIcon size={24} />
+                    <div>
+                      <div class="health-banner-title">
+                        Gideon's LokDok ist auf dem neuesten Stand (v{updateInfo.current_version})
+                      </div>
+                      <div class="health-banner-sub">
+                        {updateCheckedAt
+                          ? `Zuletzt geprüft: ${formatDateTime(updateCheckedAt)}`
+                          : "Aktuellste Version installiert"}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onClick={() => void handleOpenReleasePage(updateInfo.release_url)}
+                  >
+                    <ExternalLinkIcon size={14} />
+                    <span>GitHub Releases</span>
+                  </button>
+                </div>
+              ) : !updateError ? (
+                <div class="panel-card">
+                  <p class="panel-desc">
+                    {busyAction === "update-check"
+                      ? "Suche nach neuen Versionen auf GitHub…"
+                      : "Klicke auf „Nach Updates suchen“, um zu prüfen, ob eine neuere Version verfügbar ist."}
+                  </p>
+                </div>
+              ) : null}
+
+              <section class="panel-card">
+                <div class="toggle-row">
+                  <div class="toggle-text">
+                    <div class="toggle-title">
+                      Beim Programmstart automatisch nach Updates suchen
+                    </div>
+                    <p class="panel-desc">
+                      Prüft einmalig im Hintergrund nur die öffentliche GitHub-Release-Version.
+                      Es werden keine Dokumente oder persönlichen Daten übertragen – offline
+                      entsteht kein Fehler.
+                    </p>
+                  </div>
+                  <button
+                    id="toggle-auto-updates"
+                    type="button"
+                    role="switch"
+                    aria-checked={autoCheckUpdates}
+                    aria-label="Automatische Update-Prüfung beim Programmstart"
+                    class={`toggle-switch ${autoCheckUpdates ? "on" : ""}`}
+                    onClick={handleToggleAutoCheck}
+                  >
+                    <span class="toggle-thumb" />
+                  </button>
+                </div>
+              </section>
             </div>
           </div>
         )}

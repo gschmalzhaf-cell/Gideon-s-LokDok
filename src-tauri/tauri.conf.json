@@ -1,6 +1,6 @@
 {
   "productName": "LokDok",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "identifier": "de.gideon.lokdok",
   "build": {
     "beforeDevCommand": "pnpm dev",
