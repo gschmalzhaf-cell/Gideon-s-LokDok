@@ -1,7 +1,7 @@
 # Gideon's LokDok – Konzept
 
 Stand: 2026-12-28
-Status: Planungsphase
+Status: Planungsphase – Technologie- und Umfangsentscheidungen getroffen
 
 ## 1. Übersicht
 
@@ -31,6 +31,7 @@ Benutzers auf dem eigenen Rechner.
 - Import von Bilddateien (PNG, JPG, TIFF u. a.), PDF- und Textdateien (TXT, MD u. a.).
 - Drag & Drop sowie wahlweise Watchfolder („Inbox"), wie bei Paperless.
 - OCR (Texterkennung) für Bilder und Scans, damit Inhalte volltextdurchsuchbar werden.
+- **OCR-Engine: Tesseract (lokal)** – Entscheidung vom 2026-12-28.
 
 ### 3.2 Verwaltung und Suche
 
@@ -46,26 +47,27 @@ Benutzers auf dem eigenen Rechner.
   ausstehend, läuft, erledigt, fehlgeschlagen). Bei fehlender Internetverbindung
   werden sie später mit Wiederholungsversuchen (Retries) abgearbeitet.
 - API-Schlüssel lokal und geschützt speichern.
-- Option später: locals Modell (z. B. über Ollama/LM Studio), damit auch die KI
-  vollständig offline arbeitet. Offene Entscheidung, siehe Abschnitt 6.
+- **Kein lokales KI-Modell** (Entscheidung vom 2026-12-28): Offline-Verfügbarkeit
+  erfolgt ausschließlich über die Queue – die KI-Verarbeitung selbst benötigt
+  Internet.
 
 ### 3.4 Diagnosefunktion
 
 - Selbsttest: Ablagepfade und Berechtigungen, Datenbankzugriff, Indexzustand,
   KI-Verbindung und Queue-Status.
 - Protokolldatei (Log) und Export eines Diagnoseberichts zur Fehleranalyse.
-### 3.5 Ergänzend empfohlen (fehlte in der Erstfassung)
 
-- Backup- und Exportfunktionen (Dateien + Metadaten).
-- PDF/A-Archivierungsoption für langfristige Ablage.
-- Windows-Installer und automatisierte Tests.
+### 3.5 Beschlossene Erweiterungen (Entscheidung vom 2026-12-28)
+
+- **PDF/A-Archivierungsoption** für langfristige Ablage.
+- **Windows-Installer** und **automatisierte Tests** sind fester Bestandteil des Projekts.
 
 ## 4. Technologieempfehlung
 
 Entscheidungskriterium: Geschwindigkeit und Performance haben hohe Priorität,
 Zielplattform ist Windows, alles lokal.
 
-### Empfehlung: Rust + Tauri 2
+### Stack: Rust + Tauri 2 + Preact
 
 - **Rust** als Systemsprache: sehr hohe Performance, speichersicher, geringer
   Ressourcenverbrauch.
@@ -73,9 +75,13 @@ Zielplattform ist Windows, alles lokal.
   (unter Windows WebView2). Aktuelle stabile Version: **2.13.1** (2026-12-12);
   Version 3 liegt nur als Alpha vor. Mindest-Rust-Version (MSRV): **1.90**.
   Quelle: Context7/Tauri-Dokumentation, abgerufen 2026-12-28.
+- **Frontend: Preact mit TypeScript** – Entscheidung vom 2026-12-28. Schlankes
+  Framework (~3 kB) mit React-artiger API; von Tauri über `create-tauri-app`
+  unterstützt.
 - **SQLite** als lokale Embedded-Datenbank für Metadaten, Suchindex und KI-Queue.
-- Frontend schlank halten (TypeScript mit einem schlanken Framework oder
-  schlichtes HTML/JS); Framework-Festlegung folgt in der Implementierungsphase.
+- **Installer: Tauri-eigenes Bundling mit NSIS** – Entscheidung vom 2026-12-28.
+  `tauri build` erzeugt direkt eine Windows-Setup.exe, ohne zusätzliche Tools.
+  WiX/MSI wurde nicht gewählt.
 
 ### Alternative: C# / .NET
 
@@ -87,8 +93,7 @@ Zielplattform ist Windows, alles lokal.
 - Sinnvoll, wenn schnelle Entwicklung und Windows-Nähe wichtiger sind als der
   letzte Performance-Vorteil.
 
-**Entscheidungsvorschlag:** Rust + Tauri 2 wegen des Performance-Fokus. Die
-Alternative .NET 10 bleibt als Fallback dokumentiert.
+**Entscheidung:** Rust + Tauri 2 + Preact wegen des Performance-Fokus.
 
 ## 5. Architekturüberblick (Zielbild)
 
@@ -97,24 +102,34 @@ Module des Programms:
 | Modul | Aufgabe |
 | --- | --- |
 | Import | Aufnehmen von Bild-, PDF- und Textdateien (Drag & Drop, Watchfolder) |
-| OCR | Texterkennung für Bilder und Scans |
+| OCR (Tesseract) | Texterkennung für Bilder und Scans |
 | Index / Suche | Metadaten, Volltextindex, Tags |
 | Storage / Ablage | Verwalten der selbstbestimmt gewählten Ablageorte |
 | KI-Queue | Persistente Offline-Queue für Mistral-API-Aufgaben mit Retries |
 | Diagnose | Selbsttest, Logging, Diagnosebericht-Export |
+| Archivierung | PDF/A-Export für langfristige Ablage |
 
-## 6. Offene Entscheidungen
+## 6. Getroffene Entscheidungen
 
-1. OCR-Engine: z. B. Tesseract (lokal, bewährt) – Empfehlung, noch zu bestätigen.
-2. Locales KI-Modell für vollständige Offline-KI: ja/nein (Option über Ollama/LM Studio).
-3. Frontend-Framework innerhalb von Tauri.
-4. Installer-Format für Windows (z. B. NSIS oder Tauri-eigenes Bundling).
-5. Umfang des MVP: Welche der Funktionen aus Abschnitt 3.5 gehören in die erste Version?
+Stand: 2026-12-28
+
+| Thema | Entscheidung |
+| --- | --- |
+| Programmiersprache / Framework | Rust + Tauri 2 |
+| Frontend | Preact + TypeScript |
+| OCR-Engine | Tesseract (lokal) |
+| Lokales KI-Modell | Nein – Offline nur über Mistral-Queue |
+| Installer-Format | Tauri-Bundling mit NSIS (setup.exe) |
+| PDF/A-Archivierung | Ja |
+| Windows-Installer und Tests | Ja, fester Bestandteil |
+
+Keine offenen Richtungsentscheidungen mehr. Nächster Schritt: Implementierungs-
+Phase 2 (Projektgerüst, Basis-Import und Ablage).
 
 ## 7. Roadmap
 
-1. **Phase 1 (aktiv)**: Konzept und Dokumentation.
-2. **Phase 2**: Projektgerüst, Wahl der offenen Entscheidungen, Basis-Import und Ablage.
-3. **Phase 3**: OCR, Index und Volltextsuche.
+1. **Phase 1 (erledigt)**: Konzept und Dokumentation, Technologieentscheidungen.
+2. **Phase 2**: Projektgerüst (Rust + Tauri + Preact), Basis-Import und Ablage.
+3. **Phase 3**: OCR (Tesseract), Index und Volltextsuche.
 4. **Phase 4**: Mistral-Anbindung mit Offline-Queue.
-5. **Phase 5**: Diagnosefunktion, Tests, Windows-Installer.
+5. **Phase 5**: Diagnosefunktion, PDF/A-Export, automatisierte Tests, Windows-Installer (NSIS).
