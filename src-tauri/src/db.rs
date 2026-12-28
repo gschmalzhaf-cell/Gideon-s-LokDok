@@ -364,6 +364,72 @@ pub fn queue_counts(conn: &Connection) -> Result<QueueCounts, String> {
     })
 }
 
+pub fn has_path(conn: &Connection, path: &str) -> Result<bool, String> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM documents WHERE path = ?1",
+            params![path],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(count > 0)
+}
+
+pub fn update_tags(conn: &Connection, path: &str, tags: &str) -> Result<DocumentInfo, String> {
+    let cleaned = tags
+        .split(',')
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let updated = conn
+        .execute(
+            "UPDATE documents SET tags = ?2 WHERE path = ?1",
+            params![path, cleaned],
+        )
+        .map_err(|e| e.to_string())?;
+    if updated == 0 {
+        return Err("Dokument nicht im Index gefunden.".to_string());
+    }
+    conn.query_row(
+        &format!("SELECT {INFO_COLS} FROM documents WHERE path = ?1"),
+        params![path],
+        row_to_info,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn delete_by_path(conn: &Connection, path: &str) -> Result<bool, String> {
+    let id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM documents WHERE path = ?1",
+            params![path],
+            |r| r.get(0),
+        )
+        .ok();
+    let Some(id) = id else {
+        return Ok(false);
+    };
+    conn.execute("DELETE FROM documents_fts WHERE rowid = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM ai_queue WHERE document_path = ?1", params![path])
+        .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM documents WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+pub fn retry_failed_tasks(conn: &Connection) -> Result<usize, String> {
+    let updated = conn
+        .execute(
+            "UPDATE ai_queue SET status = 'ausstehend', retries = 0, error = NULL, updated_at = ?1 \
+             WHERE status = 'fehlgeschlagen'",
+            params![now_secs()],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +533,34 @@ mod tests {
         let counts = queue_counts(&conn).unwrap();
         assert_eq!(counts.pending, 0);
         assert_eq!(counts.failed, 1);
+
+        let retried = retry_failed_tasks(&conn).unwrap();
+        assert_eq!(retried, 1);
+        let counts = queue_counts(&conn).unwrap();
+        assert_eq!(counts.pending, 1);
+        assert_eq!(counts.failed, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_tags_and_delete_from_index() {
+        let dir = temp_dir("tags-delete");
+        let conn = open(&dir.join("test.db")).unwrap();
+        let doc = dir.join("beleg.txt");
+        fs::write(&doc, "Quittung Bäckerei 12 Euro").unwrap();
+        index_file(&conn, &doc).unwrap();
+        let path = doc.to_string_lossy().to_string();
+
+        assert!(has_path(&conn, &path).unwrap());
+        let updated = update_tags(&conn, &path, "  Steuer , Quittung, , 2026 ").unwrap();
+        assert_eq!(updated.tags, "Steuer, Quittung, 2026");
+
+        assert!(delete_by_path(&conn, &path).unwrap());
+        assert!(!has_path(&conn, &path).unwrap());
+        assert_eq!(list(&conn).unwrap().len(), 0);
+        assert_eq!(search(&conn, "Quittung").unwrap().len(), 0);
+        // Original file on disk must remain untouched
+        assert!(doc.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

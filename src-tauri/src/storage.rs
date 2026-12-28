@@ -103,3 +103,128 @@ pub fn import_file(
     }
     Ok(info)
 }
+
+#[derive(Debug, Serialize)]
+pub struct SyncResult {
+    pub added: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+pub fn document_path(app: &tauri::AppHandle, name: &str) -> Result<PathBuf, String> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name == "."
+        || name == ".."
+    {
+        return Err("Ungültiger Dateiname.".to_string());
+    }
+    let dir = ablage_dir(app)?;
+    Ok(dir.join(name))
+}
+
+fn is_supported_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if name.starts_with('.') {
+            return false;
+        }
+    }
+    crate::ocr::kind_of(path) != "sonstiges"
+}
+
+pub fn sync_dir(conn: &rusqlite::Connection, dir: &Path) -> Result<SyncResult, String> {
+    if !dir.is_dir() {
+        return Err(format!("Ablageordner existiert nicht: {}", dir.display()));
+    }
+    let entries = fs::read_dir(dir).map_err(|e| e.to_string())?;
+    let mut added = 0;
+    let mut skipped = 0;
+    let mut failed = 0;
+
+    for entry in entries {
+        let Ok(entry) = entry else {
+            failed += 1;
+            continue;
+        };
+        let path = entry.path();
+        if !is_supported_file(&path) {
+            continue;
+        }
+        let path_str = path.to_string_lossy().to_string();
+        match crate::db::has_path(conn, &path_str) {
+            Ok(true) => {
+                skipped += 1;
+                continue;
+            }
+            Ok(false) => {}
+            Err(_) => {
+                failed += 1;
+                continue;
+            }
+        }
+        match crate::db::index_file(conn, &path) {
+            Ok(_) => {
+                if let Ok(text) = crate::db::text_of(conn, &path_str) {
+                    let _ = crate::db::enqueue_ai_tasks(conn, &path_str, &text);
+                }
+                added += 1;
+            }
+            Err(_) => {
+                failed += 1;
+            }
+        }
+    }
+
+    Ok(SyncResult {
+        added,
+        skipped,
+        failed,
+    })
+}
+
+pub fn sync_ablage_dir(app: &tauri::AppHandle) -> Result<SyncResult, String> {
+    let dir = ablage_dir(app)?;
+    let conn = crate::db::open(&crate::db::db_path(app)?)?;
+    let result = sync_dir(&conn, &dir)?;
+    crate::logging::append(
+        app,
+        "INFO",
+        &format!(
+            "Ordner-Sync: {} neu, {} bereits vorhanden, {} fehlgeschlagen",
+            result.added, result.skipped, result.failed
+        ),
+    );
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_indexes_new_supported_files_only() {
+        let dir = std::env::temp_dir().join(format!("lokdok-sync-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join("rechnung.txt"), "Stromrechnung 2026").unwrap();
+        fs::write(dir.join(".hidden.txt"), "versteckt").unwrap();
+        fs::write(dir.join("ignorieren.xyz"), "unbekannt").unwrap();
+
+        let conn = crate::db::open(&dir.join("index.db")).unwrap();
+        let first = sync_dir(&conn, &dir).unwrap();
+        assert_eq!(first.added, 1);
+        assert_eq!(first.skipped, 0);
+        assert_eq!(first.failed, 0);
+
+        let second = sync_dir(&conn, &dir).unwrap();
+        assert_eq!(second.added, 0);
+        assert_eq!(second.skipped, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
