@@ -21,11 +21,10 @@ selbstbestimmter Ablage und ohne Cloud-Zwang.
 
 ## Status
 
-Phase 4 (in Arbeit): Mistral-KI-Anbindung mit persistenter Offline-Queue
-(Tags und Zusammenfassungen via `mistral-medium-latest`). Ausstehende Aufgaben
-werden bei fehlender Internetverbindung gespeichert und über „KI-Queue
-verarbeiten" später nachgeholt. Der API-Schlüssel wird lokal in `settings.json`
-abgelegt (zusätzliche Härtung, z. B. Windows DPAPI, ist für Phase 5 geplant).
+Phase 5 (in Arbeit): Diagnosefunktion mit Selbsttest und JSON-Bericht-Export,
+Logging, PDF/A-Archiv-Export (PDF/A-1b via printpdf) sowie automatisierte Tests
+und Windows-Installer-Build (NSIS) über GitHub Actions. KI-Modell: `mistral-large-4`.
+Der Installer-Build läuft als Workflow `windows-installer` ( manuell oder per Tag `v*`).
 
 ## Entwicklung
 

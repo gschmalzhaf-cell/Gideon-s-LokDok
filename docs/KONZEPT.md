@@ -134,4 +134,6 @@ Phase 2 (Projektgerüst, Basis-Import und Ablage).
    Offen: Textextraktion aus PDFs.
 4. **Phase 4 (in Arbeit)**: Mistral-Anbindung mit persistenter Offline-Queue
    (Tags, Zusammenfassungen; Retries max. 3, danach „fehlgeschlagen").
-5. **Phase 5**: Diagnosefunktion, PDF/A-Export, automatisierte Tests, Windows-Installer (NSIS).
+5. **Phase 5 (in Arbeit)**: Diagnosefunktion (Selbsttest, Logging, Bericht-Export),
+   PDF/A-Archiv-Export (PDF/A-1b via printpdf), automatisierte Tests mit CI und
+   Windows-Installer (NSIS-Build via GitHub Actions).

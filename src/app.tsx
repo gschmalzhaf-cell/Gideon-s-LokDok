@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 type DocumentInfo = {
   name: string;
@@ -19,6 +19,17 @@ type AiStatus = {
   failed: number;
 };
 
+type CheckEntry = {
+  name: string;
+  ok: boolean;
+  detail: string;
+};
+
+type DiagnoseReport = {
+  timestamp: string;
+  checks: CheckEntry[];
+};
+
 export function App() {
   const [ablageDir, setAblageDir] = useState("");
   const [documents, setDocuments] = useState<DocumentInfo[]>([]);
@@ -32,6 +43,8 @@ export function App() {
     failed: 0,
   });
   const [aiMessage, setAiMessage] = useState("");
+  const [notice, setNotice] = useState("");
+  const [report, setReport] = useState<DiagnoseReport | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -147,6 +160,51 @@ export function App() {
     }
   };
 
+  const runDiagnostics = async () => {
+    setBusy(true);
+    try {
+      const result = await invoke<DiagnoseReport>("run_diagnostics");
+      setReport(result);
+      setError("");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveReport = async () => {
+    setBusy(true);
+    try {
+      const target = await save({ defaultPath: "loklok-diagnose.json" });
+      if (typeof target === "string") {
+        await invoke("save_diagnostics_report", { target });
+        setNotice("Diagnosebericht gespeichert.");
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const exportPdf = async (doc: DocumentInfo) => {
+    setBusy(true);
+    try {
+      const base = doc.name.replace(/\.[^.]+$/, "");
+      const target = await save({ defaultPath: `${base}-archiv.pdf` });
+      if (typeof target === "string") {
+        await invoke("export_document_pdfa", { name: doc.name, target });
+        setNotice(`PDF/A-Export erstellt: ${target}`);
+        setError("");
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <main class="container">
       <h1>Gideon's LokDok</h1>
@@ -200,7 +258,26 @@ export function App() {
         </p>
         {aiMessage && <p>{aiMessage}</p>}
       </section>
+      <section>
+        <h2>Diagnose</h2>
+        <button onClick={runDiagnostics} disabled={busy}>
+          Diagnose ausführen
+        </button>{" "}
+        <button onClick={saveReport} disabled={busy || !report}>
+          Bericht speichern
+        </button>
+        {report && (
+          <ul>
+            {report.checks.map((check) => (
+              <li key={check.name} class={check.ok ? "ok" : "error"}>
+                {check.ok ? "OK" : "FEHLER"}: {check.name} – {check.detail}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
       {error && <p class="error">{error}</p>}
+      {notice && <p class="ok">{notice}</p>}
       <section>
         <h2>
           {showResults ? "Suchergebnisse" : "Dokumente"} ({documents.length})
@@ -208,7 +285,10 @@ export function App() {
         <ul>
           {documents.map((doc) => (
             <li key={doc.name}>
-              {doc.name} [{doc.kind}, {doc.ocr_status}] ({doc.size} Bytes)
+              {doc.name} [{doc.kind}, {doc.ocr_status}] ({doc.size} Bytes){" "}
+              <button onClick={() => void exportPdf(doc)} disabled={busy}>
+                PDF/A exportieren
+              </button>
               {doc.tags && <div>Tags: {doc.tags}</div>}
               {doc.summary && <div>{doc.summary}</div>}
             </li>

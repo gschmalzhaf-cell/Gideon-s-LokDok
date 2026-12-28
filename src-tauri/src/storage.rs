@@ -66,7 +66,7 @@ pub fn get_mistral_api_key(app: &tauri::AppHandle) -> Result<Option<String>, Str
     Ok(settings.mistral_api_key)
 }
 
-fn ablage_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub fn ablage_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let settings = load_settings(app)?;
     let dir = settings
         .ablage_dir
@@ -94,6 +94,7 @@ pub fn import_file(
         ));
     }
     fs::copy(src, &dest).map_err(|e| e.to_string())?;
+    crate::logging::append(app, "INFO", &format!("Import: {}", dest.display()));
     let conn = crate::db::open(&crate::db::db_path(app)?)?;
     let info = crate::db::index_file(&conn, &dest)?;
     let path_str = dest.to_string_lossy().to_string();
