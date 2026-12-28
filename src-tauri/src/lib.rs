@@ -1,7 +1,12 @@
 mod ai;
 mod db;
+mod diagnose;
+mod logging;
 mod ocr;
+mod pdf;
 mod storage;
+
+use std::fs;
 
 #[tauri::command]
 fn set_ablage_dir(app: tauri::AppHandle, dir: String) -> Result<(), String> {
@@ -50,6 +55,7 @@ fn get_ai_status(app: tauri::AppHandle) -> Result<db::AiStatus, String> {
 
 #[tauri::command]
 fn process_ai_queue(app: tauri::AppHandle) -> Result<String, String> {
+    logging::append(&app, "INFO", "KI-Queue Verarbeitung gestartet");
     let key = storage::get_mistral_api_key(&app)?.filter(|k| !k.is_empty());
     let conn = db::open(&db::db_path(&app)?)?;
     let Some(key) = key else {
@@ -74,9 +80,38 @@ fn process_ai_queue(app: tauri::AppHandle) -> Result<String, String> {
             }
         }
     }
-    Ok(format!(
-        "Queue abgearbeitet: {done} erledigt, {failed} fehlgeschlagen."
-    ))
+    let message = format!("Queue abgearbeitet: {done} erledigt, {failed} fehlgeschlagen.");
+    logging::append(&app, "INFO", &message);
+    Ok(message)
+}
+
+#[tauri::command]
+fn run_diagnostics(app: tauri::AppHandle) -> Result<diagnose::DiagnoseReport, String> {
+    logging::append(&app, "INFO", "Diagnose gestartet");
+    diagnose::run(&app)
+}
+
+#[tauri::command]
+fn save_diagnostics_report(app: tauri::AppHandle, target: String) -> Result<(), String> {
+    diagnose::save_report(&app, &target)
+}
+
+#[tauri::command]
+fn export_document_pdfa(app: tauri::AppHandle, name: String, target: String) -> Result<(), String> {
+    let dir = storage::ablage_dir(&app)?;
+    let path = dir.join(&name);
+    let path_str = path.to_string_lossy().to_string();
+    let conn = db::open(&db::db_path(&app)?)?;
+    let text = db::text_of(&conn, &path_str)?;
+    if text.trim().is_empty() {
+        return Err(
+            "Kein Text für den PDF/A-Export vorhanden (OCR bzw. Textextraktion fehlt).".to_string(),
+        );
+    }
+    let bytes = pdf::export_text_pdfa(&name, &text)?;
+    fs::write(&target, bytes).map_err(|e| e.to_string())?;
+    logging::append(&app, "INFO", &format!("PDF/A-Export: {name} -> {target}"));
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -91,7 +126,10 @@ pub fn run() {
             list_documents,
             search_documents,
             get_ai_status,
-            process_ai_queue
+            process_ai_queue,
+            run_diagnostics,
+            save_diagnostics_report,
+            export_document_pdfa
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gideon's LokDok");

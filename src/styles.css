@@ -24,3 +24,7 @@ button:disabled {
 .error {
   color: #b00020;
 }
+
+.ok {
+  color: #1a7a1a;
+}

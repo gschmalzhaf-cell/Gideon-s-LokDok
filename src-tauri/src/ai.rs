@@ -1,7 +1,7 @@
 use serde_json::json;
 
 const CHAT_COMPLETIONS_URL: &str = "https://api.mistral.ai/v1/chat/completions";
-const MODEL: &str = "mistral-medium-latest";
+const MODEL: &str = "mistral-large-4";
 
 pub fn generate(api_key: &str, task: &str, text: &str) -> Result<String, String> {
     let prompt = match task {
