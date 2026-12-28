@@ -1,6 +1,6 @@
 {
   "productName": "LokDok",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "de.gideon.lokdok",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -12,7 +12,13 @@
     "windows": [
       {
         "title": "Gideon's LokDok",
-        "label": "main"
+        "label": "main",
+        "width": 1180,
+        "height": 760,
+        "minWidth": 820,
+        "minHeight": 560,
+        "center": true,
+        "dragDropEnabled": true
       }
     ]
   },

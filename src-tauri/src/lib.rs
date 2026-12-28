@@ -98,8 +98,7 @@ fn save_diagnostics_report(app: tauri::AppHandle, target: String) -> Result<(), 
 
 #[tauri::command]
 fn export_document_pdfa(app: tauri::AppHandle, name: String, target: String) -> Result<(), String> {
-    let dir = storage::ablage_dir(&app)?;
-    let path = dir.join(&name);
+    let path = storage::document_path(&app, &name)?;
     let path_str = path.to_string_lossy().to_string();
     let conn = db::open(&db::db_path(&app)?)?;
     let text = db::text_of(&conn, &path_str)?;
@@ -112,6 +111,53 @@ fn export_document_pdfa(app: tauri::AppHandle, name: String, target: String) -> 
     fs::write(&target, bytes).map_err(|e| e.to_string())?;
     logging::append(&app, "INFO", &format!("PDF/A-Export: {name} -> {target}"));
     Ok(())
+}
+
+#[tauri::command]
+fn get_document_text(app: tauri::AppHandle, name: String) -> Result<String, String> {
+    let path = storage::document_path(&app, &name)?;
+    let path_str = path.to_string_lossy().to_string();
+    let conn = db::open(&db::db_path(&app)?)?;
+    db::text_of(&conn, &path_str)
+}
+
+#[tauri::command]
+fn update_document_tags(
+    app: tauri::AppHandle,
+    name: String,
+    tags: String,
+) -> Result<db::DocumentInfo, String> {
+    let path = storage::document_path(&app, &name)?;
+    let path_str = path.to_string_lossy().to_string();
+    let conn = db::open(&db::db_path(&app)?)?;
+    db::update_tags(&conn, &path_str, &tags)
+}
+
+#[tauri::command]
+fn remove_document_from_index(app: tauri::AppHandle, name: String) -> Result<(), String> {
+    let path = storage::document_path(&app, &name)?;
+    let path_str = path.to_string_lossy().to_string();
+    let conn = db::open(&db::db_path(&app)?)?;
+    db::delete_by_path(&conn, &path_str)?;
+    logging::append(&app, "INFO", &format!("Aus Index entfernt: {name}"));
+    Ok(())
+}
+
+#[tauri::command]
+fn retry_failed_ai_tasks(app: tauri::AppHandle) -> Result<usize, String> {
+    let conn = db::open(&db::db_path(&app)?)?;
+    let count = db::retry_failed_tasks(&conn)?;
+    logging::append(
+        &app,
+        "INFO",
+        &format!("Fehlgeschlagene KI-Aufgaben erneut eingereiht: {count}"),
+    );
+    Ok(count)
+}
+
+#[tauri::command]
+fn sync_ablage_dir(app: tauri::AppHandle) -> Result<storage::SyncResult, String> {
+    storage::sync_ablage_dir(&app)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -129,7 +175,12 @@ pub fn run() {
             process_ai_queue,
             run_diagnostics,
             save_diagnostics_report,
-            export_document_pdfa
+            export_document_pdfa,
+            get_document_text,
+            update_document_tags,
+            remove_document_from_index,
+            retry_failed_ai_tasks,
+            sync_ablage_dir
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gideon's LokDok");

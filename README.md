@@ -21,10 +21,13 @@ selbstbestimmter Ablage und ohne Cloud-Zwang.
 
 ## Status
 
-Phase 5 (in Arbeit): Diagnosefunktion mit Selbsttest und JSON-Bericht-Export,
-Logging, PDF/A-Archiv-Export (PDF/A-1b via printpdf) sowie automatisierte Tests
-und Windows-Installer-Build (NSIS) über GitHub Actions. KI-Modell: `mistral-large-4`.
-Der Installer-Build läuft als Workflow `windows-installer` ( manuell oder per Tag `v*`).
+Version `0.2.0`: Überarbeitete, benutzerfreundliche Desktop-Oberfläche (Sidebar-Navigation,
+Live-Volltextsuche mit Typ-/Tag-Filtern und Sortierung, Drag & Drop sowie Mehrfach-Import,
+Ordner-Synchronisierung, Detail-Inspektor mit Volltextvorschau und Tag-Bearbeitung,
+Mistral-KI-Warteschlange inkl. erneutem Einreihen fehlgeschlagener Aufgaben sowie
+Diagnose-Ansicht mit Handlungshinweisen). KI-Modell: `mistral-large-4`.
+Der Windows-Installer-Build (NSIS) läuft über den Workflow `windows-installer`
+(manuell oder automatisch bei Tags `v*` mit direktem Upload zum GitHub Release).
 
 ## Entwicklung
 

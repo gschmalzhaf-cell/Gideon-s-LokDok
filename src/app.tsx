@@ -1,41 +1,70 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
-import { invoke } from "@tauri-apps/api/core";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { api } from "./api";
+import {
+  diagnosticHint,
+  folderBasename,
+  formatBytes,
+  formatDateTime,
+  formatReportTimestamp,
+  formatShortDate,
+  kindLabel,
+  ocrStatusMeta,
+  parseTags,
+} from "./format";
+import {
+  ActivityIcon,
+  AlertCircleIcon,
+  CheckCircleIcon,
+  ClockIcon,
+  CopyIcon,
+  DocumentKindIcon,
+  DownloadIcon,
+  EyeIcon,
+  EyeOffIcon,
+  FolderIcon,
+  KeyIcon,
+  LogoIcon,
+  PlusIcon,
+  RefreshIcon,
+  SearchIcon,
+  ShieldIcon,
+  SparklesIcon,
+  TagIcon,
+  TrashIcon,
+  UploadIcon,
+  XIcon,
+} from "./icons";
+import type {
+  AiStatus,
+  DiagnoseReport,
+  DocumentInfo,
+  KindFilter,
+  NavTab,
+  SortOption,
+  ToastItem,
+  ToastTone,
+} from "./types";
 
-type DocumentInfo = {
-  name: string;
-  size: number;
-  modified: number;
-  kind: string;
-  ocr_status: string;
-  tags: string;
-  summary: string;
-};
-
-type AiStatus = {
-  has_key: boolean;
-  pending: number;
-  done: number;
-  failed: number;
-};
-
-type CheckEntry = {
-  name: string;
-  ok: boolean;
-  detail: string;
-};
-
-type DiagnoseReport = {
-  timestamp: string;
-  checks: CheckEntry[];
-};
+const APP_VERSION = "0.2.0";
 
 export function App() {
+  const [activeTab, setActiveTab] = useState<NavTab>("documents");
   const [ablageDir, setAblageDir] = useState("");
   const [documents, setDocuments] = useState<DocumentInfo[]>([]);
+  const [searchResults, setSearchResults] = useState<DocumentInfo[] | null>(null);
   const [query, setQuery] = useState("");
-  const [showResults, setShowResults] = useState(false);
+  const [kindFilter, setKindFilter] = useState<KindFilter>("alle");
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [sortBy, setSortBy] = useState<SortOption>("name");
+
+  const [selectedName, setSelectedName] = useState<string | null>(null);
+  const [docText, setDocText] = useState<string>("");
+  const [loadingText, setLoadingText] = useState(false);
+  const [newTagInput, setNewTagInput] = useState("");
+  const [confirmRemove, setConfirmRemove] = useState(false);
+
   const [apiKey, setApiKey] = useState("");
+  const [showApiKey, setShowApiKey] = useState(false);
   const [aiStatus, setAiStatus] = useState<AiStatus>({
     has_key: false,
     pending: 0,
@@ -43,258 +72,1545 @@ export function App() {
     failed: 0,
   });
   const [aiMessage, setAiMessage] = useState("");
-  const [notice, setNotice] = useState("");
+
   const [report, setReport] = useState<DiagnoseReport | null>(null);
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const toastIdRef = useRef(1);
+
+  const pushToast = useCallback((tone: ToastTone, message: string) => {
+    const id = toastIdRef.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, tone, message }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, tone === "error" ? 6500 : 4000);
+  }, []);
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   const refreshAiStatus = useCallback(async () => {
     try {
-      setAiStatus(await invoke<AiStatus>("get_ai_status"));
+      setAiStatus(await api.getAiStatus());
     } catch {
-      // Status ist optional, Fehler werden nicht blockierend angezeigt.
+      // Optional status polling does not block the workspace.
     }
   }, []);
 
-  const refresh = useCallback(async () => {
+  const refreshAll = useCallback(async () => {
     try {
-      const dir = await invoke<string>("get_ablage_dir");
+      const dir = await api.getAblageDir();
       setAblageDir(dir);
-      const docs = dir ? await invoke<DocumentInfo[]>("list_documents") : [];
+      const docs = dir ? await api.listDocuments() : [];
       setDocuments(docs);
-      setShowResults(false);
-      setError("");
+      setSearchResults(null);
     } catch (e) {
-      setError(String(e));
+      pushToast("error", `Daten konnten nicht geladen werden: ${String(e)}`);
     }
     await refreshAiStatus();
-  }, [refreshAiStatus]);
+  }, [pushToast, refreshAiStatus]);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    void refreshAll();
+  }, [refreshAll]);
 
-  const chooseAblageDir = async () => {
-    setBusy(true);
-    try {
-      const selected = await open({ directory: true, multiple: false });
-      if (typeof selected === "string") {
-        await invoke("set_ablage_dir", { dir: selected });
-      }
-      await refresh();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
+  // Live debounced full-text search
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed || !ablageDir) {
+      setSearchResults(null);
+      return;
     }
-  };
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const found = await api.searchDocuments(trimmed);
+          setSearchResults(found);
+        } catch (e) {
+          pushToast("error", `Suche fehlgeschlagen: ${String(e)}`);
+        }
+      })();
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [query, ablageDir, pushToast]);
 
-  const importDocument = async () => {
-    setBusy(true);
+  // Global keyboard shortcuts: Ctrl+K / Cmd+K focuses search, Escape closes inspector
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setActiveTab("documents");
+        window.setTimeout(() => searchInputRef.current?.focus(), 0);
+      } else if (e.key === "Escape") {
+        if (confirmRemove) {
+          setConfirmRemove(false);
+        } else if (selectedName) {
+          setSelectedName(null);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirmRemove, selectedName]);
+
+  // Auto-run diagnostics when entering the Diagnose tab the first time
+  const runDiagnostics = useCallback(async () => {
+    setBusyAction("diagnostics");
     try {
-      const selected = await open({
-        multiple: false,
-        filters: [
-          {
-            name: "Dokumente",
-            extensions: ["png", "jpg", "jpeg", "tiff", "pdf", "txt", "md"],
-          },
-        ],
+      const res = await api.runDiagnostics();
+      setReport(res);
+    } catch (e) {
+      pushToast("error", `Diagnose fehlgeschlagen: ${String(e)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  }, [pushToast]);
+
+  useEffect(() => {
+    if (activeTab === "diagnostics" && !report) {
+      void runDiagnostics();
+    }
+  }, [activeTab, report, runDiagnostics]);
+
+  // Import helper supporting multiple paths (picker or drag & drop)
+  const importPaths = useCallback(
+    async (paths: string[]) => {
+      if (!paths.length) return;
+      if (!ablageDir) {
+        pushToast("info", "Bitte wähle zuerst einen Ablageordner aus.");
+        return;
+      }
+      setBusyAction("import");
+      let imported = 0;
+      const errors: string[] = [];
+      let lastImported: string | null = null;
+      try {
+        for (const source of paths) {
+          try {
+            const info = await api.importFile(source);
+            imported++;
+            lastImported = info.name;
+          } catch (e) {
+            errors.push(String(e));
+          }
+        }
+        await refreshAll();
+        if (lastImported) {
+          setSelectedName(lastImported);
+          setActiveTab("documents");
+        }
+        if (imported > 0 && errors.length === 0) {
+          pushToast(
+            "success",
+            imported === 1
+              ? `Dokument „${lastImported}“ importiert und indexiert.`
+              : `${imported} Dokumente importiert und indexiert.`
+          );
+        } else if (imported > 0 && errors.length > 0) {
+          pushToast(
+            "info",
+            `${imported} importiert, ${errors.length} übersprungen: ${errors[0]}`
+          );
+        } else if (errors.length > 0) {
+          pushToast("error", errors[0]);
+        }
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [ablageDir, pushToast, refreshAll]
+  );
+
+  // Tauri native window Drag & Drop listener
+  useEffect(() => {
+    let cleanup: (() => void) | null = null;
+    void api
+      .listenDragDrop({
+        onEnter: () => setIsDragging(true),
+        onLeave: () => setIsDragging(false),
+        onDrop: (paths) => {
+          setIsDragging(false);
+          void importPaths(paths);
+        },
+      })
+      .then((unlisten) => {
+        cleanup = unlisten;
       });
-      if (typeof selected === "string") {
-        await invoke("import_file", { source: selected });
+    return () => {
+      cleanup?.();
+    };
+  }, [importPaths]);
+
+  const activeList = searchResults ?? documents;
+
+  const selectedDoc = useMemo(
+    () =>
+      activeList.find((d) => d.name === selectedName) ??
+      documents.find((d) => d.name === selectedName) ??
+      null,
+    [activeList, documents, selectedName]
+  );
+
+  // Load extracted OCR text whenever selection changes
+  useEffect(() => {
+    setConfirmRemove(false);
+    setNewTagInput("");
+    if (!selectedDoc) {
+      setDocText("");
+      return;
+    }
+    let cancelled = false;
+    setLoadingText(true);
+    void api
+      .getDocumentText(selectedDoc.name)
+      .then((text) => {
+        if (!cancelled) setDocText(text);
+      })
+      .catch(() => {
+        if (!cancelled) setDocText("");
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingText(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDoc?.name]);
+
+  // All tags with counts across library (for sidebar tag navigation)
+  const tagStats = useMemo(() => {
+    const counts = new Map<string, { label: string; count: number }>();
+    for (const doc of documents) {
+      for (const tag of parseTags(doc.tags)) {
+        const key = tag.toLowerCase();
+        const prev = counts.get(key);
+        if (prev) {
+          prev.count += 1;
+        } else {
+          counts.set(key, { label: tag, count: 1 });
+        }
       }
-      await refresh();
+    }
+    return [...counts.values()].sort((a, b) =>
+      b.count !== a.count ? b.count - a.count : a.label.localeCompare(b.label, "de")
+    );
+  }, [documents]);
+
+  // Kind counts for filter tabs
+  const kindCounts = useMemo(() => {
+    const counts = { alle: activeList.length, bild: 0, text: 0, pdf: 0 };
+    for (const doc of activeList) {
+      if (doc.kind === "bild") counts.bild++;
+      else if (doc.kind === "text") counts.text++;
+      else if (doc.kind === "pdf") counts.pdf++;
+    }
+    return counts;
+  }, [activeList]);
+
+  // Filtered and sorted documents
+  const visibleDocuments = useMemo(() => {
+    let list = activeList;
+    if (kindFilter !== "alle") {
+      list = list.filter((d) => d.kind === kindFilter);
+    }
+    if (tagFilter) {
+      const target = tagFilter.toLowerCase();
+      list = list.filter((d) =>
+        parseTags(d.tags).some((t) => t.toLowerCase() === target)
+      );
+    }
+    const sorted = [...list];
+    if (sortBy === "modified_desc") {
+      sorted.sort((a, b) => b.modified - a.modified);
+    } else if (sortBy === "size_desc") {
+      sorted.sort((a, b) => b.size - a.size);
+    } else {
+      sorted.sort((a, b) => a.name.localeCompare(b.name, "de", { numeric: true }));
+    }
+    return sorted;
+  }, [activeList, kindFilter, tagFilter, sortBy]);
+
+  // Actions
+  const handleChooseAblage = async () => {
+    setBusyAction("folder");
+    try {
+      const selected = await api.chooseAblageDir();
+      if (selected) {
+        await api.setAblageDir(selected);
+        const sync = await api.syncAblageDir();
+        await refreshAll();
+        if (sync.added > 0) {
+          pushToast(
+            "success",
+            `Ablageordner gesetzt – ${sync.added} vorhandene Datei(en) eingelesen.`
+          );
+        } else {
+          pushToast("success", `Ablageordner gespeichert: ${folderBasename(selected)}`);
+        }
+      }
     } catch (e) {
-      setError(String(e));
+      pushToast("error", String(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
-  const doSearch = async (e: Event) => {
+  const handleSyncFolder = async () => {
+    if (!ablageDir) return;
+    setBusyAction("sync");
+    try {
+      const res = await api.syncAblageDir();
+      await refreshAll();
+      if (res.added > 0) {
+        pushToast(
+          "success",
+          `${res.added} neue Datei(en) im Ablageordner gefunden und indexiert.`
+        );
+      } else {
+        pushToast("info", "Ablageordner ist auf dem neuesten Stand.");
+      }
+    } catch (e) {
+      pushToast("error", `Synchronisierung fehlgeschlagen: ${String(e)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handlePickImport = async () => {
+    if (!ablageDir) {
+      pushToast("info", "Bitte wähle zuerst einen Ablageordner aus.");
+      return;
+    }
+    try {
+      const paths = await api.pickFilesToImport();
+      await importPaths(paths);
+    } catch (e) {
+      pushToast("error", String(e));
+    }
+  };
+
+  const handleSearchSubmit = async (e: Event) => {
     e.preventDefault();
-    if (!query.trim()) return;
-    setBusy(true);
+    const trimmed = query.trim();
+    if (!trimmed || !ablageDir) {
+      setSearchResults(null);
+      return;
+    }
+    setBusyAction("search");
     try {
-      const results = await invoke<DocumentInfo[]>("search_documents", { query });
-      setDocuments(results);
-      setShowResults(true);
-      setError("");
+      setSearchResults(await api.searchDocuments(trimmed));
     } catch (err) {
-      setError(String(err));
+      pushToast("error", String(err));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
-  const resetSearch = () => {
+  const handleResetFilters = () => {
     setQuery("");
-    void refresh();
+    setSearchResults(null);
+    setKindFilter("alle");
+    setTagFilter(null);
   };
 
-  const saveApiKey = async () => {
-    setBusy(true);
+  const handleExportPdf = async (doc: DocumentInfo) => {
+    setBusyAction(`pdf:${doc.name}`);
     try {
-      await invoke("set_mistral_api_key", { key: apiKey });
+      const target = await api.exportDocumentPdfa(doc);
+      if (target) {
+        pushToast("success", `PDF/A-Archiv gespeichert: ${folderBasename(target)}`);
+      }
+    } catch (e) {
+      pushToast("error", String(e));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCopyText = async () => {
+    if (!docText.trim()) return;
+    try {
+      await navigator.clipboard.writeText(docText);
+      pushToast("success", "Erkannter Volltext in die Zwischenablage kopiert.");
+    } catch {
+      pushToast("error", "Text konnte nicht in die Zwischenablage kopiert werden.");
+    }
+  };
+
+  const handleSaveTags = async (doc: DocumentInfo, nextTags: string[]) => {
+    setBusyAction("tags");
+    try {
+      const updated = await api.updateDocumentTags(doc.name, nextTags.join(", "));
+      setDocuments((prev) => prev.map((d) => (d.name === updated.name ? updated : d)));
+      setSearchResults((prev) =>
+        prev ? prev.map((d) => (d.name === updated.name ? updated : d)) : null
+      );
+      pushToast("success", "Tags gespeichert.");
+    } catch (e) {
+      pushToast("error", `Tags konnten nicht gespeichert werden: ${String(e)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleAddTag = async (e: Event) => {
+    e.preventDefault();
+    if (!selectedDoc) return;
+    const candidate = newTagInput.trim();
+    if (!candidate) return;
+    const current = parseTags(selectedDoc.tags);
+    if (current.some((t) => t.toLowerCase() === candidate.toLowerCase())) {
+      setNewTagInput("");
+      return;
+    }
+    setNewTagInput("");
+    await handleSaveTags(selectedDoc, [...current, candidate]);
+  };
+
+  const handleRemoveTag = async (tagToRemove: string) => {
+    if (!selectedDoc) return;
+    const next = parseTags(selectedDoc.tags).filter(
+      (t) => t.toLowerCase() !== tagToRemove.toLowerCase()
+    );
+    await handleSaveTags(selectedDoc, next);
+  };
+
+  const handleRemoveFromIndex = async () => {
+    if (!selectedDoc) return;
+    setBusyAction("remove");
+    try {
+      const removedName = selectedDoc.name;
+      await api.removeDocumentFromIndex(removedName);
+      setSelectedName(null);
+      setConfirmRemove(false);
+      await refreshAll();
+      pushToast(
+        "info",
+        `„${removedName}“ aus dem Index entfernt (Originaldatei bleibt erhalten).`
+      );
+    } catch (e) {
+      pushToast("error", String(e));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveApiKey = async (e: Event) => {
+    e.preventDefault();
+    if (!apiKey.trim()) return;
+    setBusyAction("apikey");
+    try {
+      await api.setMistralApiKey(apiKey);
       setApiKey("");
-      setAiMessage("API-Schlüssel lokal gespeichert.");
+      setShowApiKey(false);
+      setAiMessage("Mistral API-Schlüssel wurde lokal gespeichert.");
+      pushToast("success", "Mistral API-Schlüssel lokal gespeichert.");
       await refreshAiStatus();
     } catch (e) {
-      setError(String(e));
+      pushToast("error", String(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
-  const processQueue = async () => {
-    setBusy(true);
+  const handleClearApiKey = async () => {
+    setBusyAction("apikey");
     try {
-      const message = await invoke<string>("process_ai_queue");
+      await api.setMistralApiKey("");
+      setAiMessage("API-Schlüssel entfernt.");
+      pushToast("info", "Mistral API-Schlüssel wurde entfernt.");
+      await refreshAiStatus();
+    } catch (e) {
+      pushToast("error", String(e));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleProcessQueue = async () => {
+    setBusyAction("queue");
+    try {
+      const message = await api.processAiQueue();
       setAiMessage(message);
-      await refresh();
+      await refreshAll();
+      pushToast("success", message);
     } catch (e) {
-      setError(String(e));
+      pushToast("error", String(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
-  const runDiagnostics = async () => {
-    setBusy(true);
+  const handleRetryFailed = async () => {
+    setBusyAction("retry");
     try {
-      const result = await invoke<DiagnoseReport>("run_diagnostics");
-      setReport(result);
-      setError("");
+      const count = await api.retryFailedAiTasks();
+      await refreshAiStatus();
+      setAiMessage(
+        count > 0
+          ? `${count} fehlgeschlagene Aufgabe(n) wieder in die Warteschlange eingereiht.`
+          : "Keine fehlgeschlagenen Aufgaben vorhanden."
+      );
+      pushToast("info", `${count} Aufgabe(n) erneut eingereiht.`);
     } catch (e) {
-      setError(String(e));
+      pushToast("error", String(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
-  const saveReport = async () => {
-    setBusy(true);
+  const handleSaveReport = async () => {
+    setBusyAction("save-report");
     try {
-      const target = await save({ defaultPath: "loklok-diagnose.json" });
-      if (typeof target === "string") {
-        await invoke("save_diagnostics_report", { target });
-        setNotice("Diagnosebericht gespeichert.");
+      const saved = await api.saveDiagnosticsReport();
+      if (saved) {
+        pushToast("success", `Diagnosebericht gespeichert: ${folderBasename(saved)}`);
       }
     } catch (e) {
-      setError(String(e));
+      pushToast("error", String(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
-  const exportPdf = async (doc: DocumentInfo) => {
-    setBusy(true);
-    try {
-      const base = doc.name.replace(/\.[^.]+$/, "");
-      const target = await save({ defaultPath: `${base}-archiv.pdf` });
-      if (typeof target === "string") {
-        await invoke("export_document_pdfa", { name: doc.name, target });
-        setNotice(`PDF/A-Export erstellt: ${target}`);
-        setError("");
-      }
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const isBusy = busyAction !== null;
+  const diagFailedCount = report ? report.checks.filter((c) => !c.ok).length : 0;
 
   return (
-    <main class="container">
-      <h1>Gideon's LokDok</h1>
-      <section>
-        <h2>Ablage</h2>
-        <p>{ablageDir || "Kein Ablageordner gewählt."}</p>
-        <button onClick={chooseAblageDir} disabled={busy}>
-          Ablageordner wählen
-        </button>{" "}
-        <button onClick={importDocument} disabled={busy || !ablageDir}>
-          Datei importieren
+    <div class="app-shell">
+      {/* Left Navigation Sidebar */}
+      <aside class="sidebar" aria-label="Hauptnavigation">
+        <div class="brand">
+          <div class="brand-mark">
+            <LogoIcon size={30} />
+          </div>
+          <div>
+            <div class="brand-title">Gideon's LokDok</div>
+            <div class="brand-sub">
+              <span>Lokal &amp; privat</span>
+              <span class="version-pill">v{APP_VERSION}</span>
+            </div>
+          </div>
+        </div>
+
+        <button
+          id="btn-sidebar-import"
+          type="button"
+          class="btn btn-primary sidebar-cta"
+          onClick={handlePickImport}
+          disabled={isBusy || !ablageDir}
+          title={
+            ablageDir
+              ? "Ein oder mehrere Dokumente importieren"
+              : "Wähle zuerst unten einen Ablageordner"
+          }
+        >
+          {busyAction === "import" ? <span class="spinner" /> : <UploadIcon size={16} />}
+          <span>Dokumente importieren</span>
         </button>
-      </section>
-      <section>
-        <h2>Suche</h2>
-        <form onSubmit={doSearch}>
-          <input
-            type="search"
-            value={query}
-            onInput={(e) => setQuery(e.currentTarget.value)}
-            placeholder="Volltextsuche, z. B. Rechnung"
-          />{" "}
-          <button type="submit" disabled={busy || !ablageDir}>
-            Suchen
-          </button>{" "}
-          {showResults && (
-            <button type="button" onClick={resetSearch}>
-              Alle Dokumente
-            </button>
-          )}
-        </form>
-      </section>
-      <section>
-        <h2>Mistral KI</h2>
-        <input
-          type="password"
-          value={apiKey}
-          onInput={(e) => setApiKey(e.currentTarget.value)}
-          placeholder="Mistral API-Schlüssel"
-        />{" "}
-        <button onClick={saveApiKey} disabled={busy || !apiKey}>
-          Schlüssel speichern
-        </button>{" "}
-        <button onClick={processQueue} disabled={busy}>
-          KI-Queue verarbeiten
-        </button>
-        <p>
-          Queue: {aiStatus.pending} ausstehend, {aiStatus.done} erledigt,{" "}
-          {aiStatus.failed} fehlgeschlagen
-          {!aiStatus.has_key && " – kein API-Schlüssel hinterlegt"}
-        </p>
-        {aiMessage && <p>{aiMessage}</p>}
-      </section>
-      <section>
-        <h2>Diagnose</h2>
-        <button onClick={runDiagnostics} disabled={busy}>
-          Diagnose ausführen
-        </button>{" "}
-        <button onClick={saveReport} disabled={busy || !report}>
-          Bericht speichern
-        </button>
-        {report && (
-          <ul>
-            {report.checks.map((check) => (
-              <li key={check.name} class={check.ok ? "ok" : "error"}>
-                {check.ok ? "OK" : "FEHLER"}: {check.name} – {check.detail}
-              </li>
-            ))}
-          </ul>
+
+        <nav class="nav-list">
+          <button
+            id="nav-documents"
+            type="button"
+            class={`nav-item ${activeTab === "documents" ? "active" : ""}`}
+            onClick={() => setActiveTab("documents")}
+          >
+            <FolderIcon size={17} />
+            <span class="nav-item-label">Dokumente</span>
+            <span class="nav-badge">{documents.length}</span>
+          </button>
+
+          <button
+            id="nav-ai"
+            type="button"
+            class={`nav-item ${activeTab === "ai" ? "active" : ""}`}
+            onClick={() => setActiveTab("ai")}
+          >
+            <SparklesIcon size={17} />
+            <span class="nav-item-label">Mistral KI</span>
+            {aiStatus.failed > 0 ? (
+              <span class="nav-badge danger" title={`${aiStatus.failed} fehlgeschlagen`}>
+                {aiStatus.failed}!
+              </span>
+            ) : aiStatus.pending > 0 ? (
+              <span class="nav-badge warn" title={`${aiStatus.pending} ausstehend`}>
+                {aiStatus.pending}
+              </span>
+            ) : (
+              <span class="nav-badge ok">OK</span>
+            )}
+          </button>
+
+          <button
+            id="nav-diagnostics"
+            type="button"
+            class={`nav-item ${activeTab === "diagnostics" ? "active" : ""}`}
+            onClick={() => setActiveTab("diagnostics")}
+          >
+            <ActivityIcon size={17} />
+            <span class="nav-item-label">Diagnose</span>
+            {report && (
+              <span class={`nav-badge ${diagFailedCount === 0 ? "ok" : "warn"}`}>
+                {diagFailedCount === 0 ? "OK" : diagFailedCount}
+              </span>
+            )}
+          </button>
+        </nav>
+
+        {tagStats.length > 0 && (
+          <div class="sidebar-tags">
+            <div class="sidebar-section-head">
+              <span>Tags</span>
+              {tagFilter && (
+                <button
+                  type="button"
+                  class="icon-btn"
+                  style={{ width: "20px", height: "20px" }}
+                  onClick={() => setTagFilter(null)}
+                  title="Tag-Filter zurücksetzen"
+                >
+                  <XIcon size={13} />
+                </button>
+              )}
+            </div>
+            <div class="tag-cloud">
+              {tagStats.map((t) => {
+                const active = tagFilter?.toLowerCase() === t.label.toLowerCase();
+                return (
+                  <button
+                    key={t.label}
+                    type="button"
+                    class={`sidebar-tag ${active ? "active" : ""}`}
+                    onClick={() => {
+                      setActiveTab("documents");
+                      setTagFilter(active ? null : t.label);
+                    }}
+                  >
+                    <span>{t.label}</span>
+                    <span class="sidebar-tag-count">{t.count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         )}
-      </section>
-      {error && <p class="error">{error}</p>}
-      {notice && <p class="ok">{notice}</p>}
-      <section>
-        <h2>
-          {showResults ? "Suchergebnisse" : "Dokumente"} ({documents.length})
-        </h2>
-        <ul>
-          {documents.map((doc) => (
-            <li key={doc.name}>
-              {doc.name} [{doc.kind}, {doc.ocr_status}] ({doc.size} Bytes){" "}
-              <button onClick={() => void exportPdf(doc)} disabled={busy}>
-                PDF/A exportieren
+
+        <div class={`storage-card ${ablageDir ? "" : "unset"}`}>
+          <div class="storage-card-label">
+            <FolderIcon size={13} />
+            <span>Ablageordner</span>
+          </div>
+          {ablageDir ? (
+            <>
+              <div class="storage-card-name" title={ablageDir}>
+                {folderBasename(ablageDir)}
+              </div>
+              <div class="storage-card-path" title={ablageDir}>
+                {ablageDir}
+              </div>
+              <div class="storage-card-actions">
+                <button
+                  id="btn-sync-folder"
+                  type="button"
+                  class="btn"
+                  onClick={handleSyncFolder}
+                  disabled={isBusy}
+                  title="Ablageordner nach neuen Dateien durchsuchen"
+                >
+                  {busyAction === "sync" ? (
+                    <span class="spinner" />
+                  ) : (
+                    <RefreshIcon size={13} />
+                  )}
+                  <span>Einlesen</span>
+                </button>
+                <button
+                  id="btn-change-folder"
+                  type="button"
+                  class="btn"
+                  onClick={handleChooseAblage}
+                  disabled={isBusy}
+                  title="Anderen Ablageordner wählen"
+                >
+                  <span>Ändern</span>
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div class="storage-card-name">Noch nicht gewählt</div>
+              <div class="storage-card-actions">
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  onClick={handleChooseAblage}
+                  disabled={isBusy}
+                >
+                  <span>Ordner wählen</span>
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <main class="main-area">
+        {activeTab === "documents" && (
+          <>
+            {!ablageDir ? (
+              /* Guided First-Run Onboarding */
+              <div class="center-state">
+                <section class="onboarding-card">
+                  <div class="onboarding-badge">
+                    <ShieldIcon size={14} />
+                    <span>100 % lokal auf deinem PC</span>
+                  </div>
+                  <h1>Willkommen bei Gideon's LokDok</h1>
+                  <p class="onboarding-lead">
+                    Organisiere Scans, Rechnungen, PDFs und Notizen komplett lokal – ohne
+                    Cloud-Zwang. Du bestimmst selbst, in welchem Ordner deine Dateien liegen.
+                  </p>
+
+                  <div class="steps-grid">
+                    <div class="step-tile">
+                      <div class="step-num">1</div>
+                      <div class="step-title">Ordner wählen</div>
+                      <div class="step-desc">
+                        Wähle deinen gewünschten Ablageordner. Vorhandene Dateien werden
+                        automatisch eingelesen.
+                      </div>
+                    </div>
+                    <div class="step-tile">
+                      <div class="step-num">2</div>
+                      <div class="step-title">Ablegen &amp; OCR</div>
+                      <div class="step-desc">
+                        Ziehe Bilder, PDFs oder Textdateien einfach per Drag &amp; Drop ins
+                        Fenster.
+                      </div>
+                    </div>
+                    <div class="step-tile">
+                      <div class="step-num">3</div>
+                      <div class="step-title">Suchen &amp; Archivieren</div>
+                      <div class="step-desc">
+                        Finde Inhalte sofort per Volltextsuche, sortiere mit Tags und
+                        exportiere als PDF/A.
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    id="btn-onboarding-choose-folder"
+                    type="button"
+                    class="btn btn-primary"
+                    onClick={handleChooseAblage}
+                    disabled={isBusy}
+                  >
+                    <FolderIcon size={17} />
+                    <span>Ablageordner auswählen</span>
+                  </button>
+                </section>
+              </div>
+            ) : (
+              <div class="workspace-split">
+                <section class="documents-pane" aria-label="Dokumentenliste">
+                  {/* Search & Filter Toolbar */}
+                  <div class="toolbar">
+                    <div class="toolbar-row">
+                      <form class="search-box" onSubmit={handleSearchSubmit}>
+                        <span class="search-icon">
+                          <SearchIcon size={16} />
+                        </span>
+                        <input
+                          ref={searchInputRef}
+                          id="input-search"
+                          type="text"
+                          class="search-input"
+                          value={query}
+                          onInput={(e) => setQuery(e.currentTarget.value)}
+                          placeholder="Volltext & Dateinamen durchsuchen…"
+                          aria-label="Dokumente durchsuchen"
+                        />
+                        {query ? (
+                          <button
+                            type="button"
+                            class="search-clear"
+                            onClick={() => {
+                              setQuery("");
+                              setSearchResults(null);
+                              searchInputRef.current?.focus();
+                            }}
+                            title="Suche leeren"
+                            aria-label="Suche leeren"
+                          >
+                            <XIcon size={13} />
+                          </button>
+                        ) : (
+                          <span class="search-shortcut" aria-hidden="true">
+                            Strg+K
+                          </span>
+                        )}
+                      </form>
+                    </div>
+
+                    <div class="filters-row">
+                      <div class="segmented" role="tablist" aria-label="Dateityp filtern">
+                        {(
+                          [
+                            ["alle", "Alle", kindCounts.alle],
+                            ["bild", "Bilder", kindCounts.bild],
+                            ["text", "Text", kindCounts.text],
+                            ["pdf", "PDF", kindCounts.pdf],
+                          ] as const
+                        ).map(([value, label, count]) => (
+                          <button
+                            key={value}
+                            type="button"
+                            role="tab"
+                            aria-selected={kindFilter === value}
+                            class={`segmented-btn ${kindFilter === value ? "active" : ""}`}
+                            onClick={() => setKindFilter(value)}
+                          >
+                            <span>{label}</span>
+                            <span class="segmented-count">{count}</span>
+                          </button>
+                        ))}
+                      </div>
+
+                      <div class="filters-right">
+                        {tagFilter && (
+                          <span class="active-filter-chip">
+                            <TagIcon size={12} />
+                            <span>{tagFilter}</span>
+                            <button
+                              type="button"
+                              onClick={() => setTagFilter(null)}
+                              aria-label={`Tag-Filter ${tagFilter} entfernen`}
+                            >
+                              <XIcon size={12} />
+                            </button>
+                          </span>
+                        )}
+
+                        <select
+                          id="select-sort"
+                          class="sort-select"
+                          aria-label="Sortierung"
+                          value={sortBy}
+                          onChange={(e) =>
+                            setSortBy(e.currentTarget.value as SortOption)
+                          }
+                        >
+                          <option value="name">Sortierung: Name (A–Z)</option>
+                          <option value="modified_desc">Sortierung: Neueste zuerst</option>
+                          <option value="size_desc">Sortierung: Größe</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+
+                  {searchResults !== null && (
+                    <div class="search-banner">
+                      <span>
+                        <strong>{visibleDocuments.length}</strong> Treffer für „{query.trim()}“
+                      </span>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        onClick={() => {
+                          setQuery("");
+                          setSearchResults(null);
+                        }}
+                      >
+                        Alle Dokumente anzeigen
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Document List or Empty State */}
+                  {documents.length === 0 ? (
+                    <div class="center-state">
+                      <div class="dropzone-empty">
+                        <div class="dropzone-icon">
+                          <UploadIcon size={24} />
+                        </div>
+                        <h2>Noch keine Dokumente im Index</h2>
+                        <p>
+                          Ziehe Dateien einfach per Drag &amp; Drop in dieses Fenster oder
+                          wähle sie über den Dateidialog aus.
+                        </p>
+                        <div class="format-pills">
+                          {["PNG", "JPG", "TIFF", "PDF", "TXT", "MD"].map((ext) => (
+                            <span key={ext} class="format-pill">
+                              {ext}
+                            </span>
+                          ))}
+                        </div>
+                        <div class="empty-actions">
+                          <button
+                            type="button"
+                            class="btn btn-primary"
+                            onClick={handlePickImport}
+                            disabled={isBusy}
+                          >
+                            <UploadIcon size={16} />
+                            <span>Dateien auswählen</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="btn"
+                            onClick={handleSyncFolder}
+                            disabled={isBusy}
+                          >
+                            <RefreshIcon size={15} />
+                            <span>Ordner neu einlesen</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : visibleDocuments.length === 0 ? (
+                    <div class="center-state">
+                      <div class="dropzone-empty">
+                        <div class="dropzone-icon">
+                          <SearchIcon size={22} />
+                        </div>
+                        <h2>Keine passenden Dokumente gefunden</h2>
+                        <p>
+                          Passe deine Suchbegriffe oder aktiven Filter an, um wieder alle
+                          Dokumente zu sehen.
+                        </p>
+                        <div class="empty-actions">
+                          <button type="button" class="btn" onClick={handleResetFilters}>
+                            Filter &amp; Suche zurücksetzen
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div class="doc-scroll">
+                      <ul class="doc-list">
+                        {visibleDocuments.map((doc) => {
+                          const selected = selectedDoc?.name === doc.name;
+                          const ocr = ocrStatusMeta(doc.ocr_status);
+                          const tags = parseTags(doc.tags);
+                          const canExportPdf = doc.ocr_status === "erledigt";
+                          return (
+                            <li
+                              key={doc.name}
+                              class={`doc-card ${selected ? "selected" : ""}`}
+                              onClick={() => setSelectedName(doc.name)}
+                            >
+                              <div class={`doc-icon-badge kind-${doc.kind}`}>
+                                <DocumentKindIcon kind={doc.kind} size={20} />
+                              </div>
+
+                              <div class="doc-main">
+                                <div class="doc-title-row">
+                                  <span class="doc-name" title={doc.name}>
+                                    {doc.name}
+                                  </span>
+                                </div>
+
+                                <div class="doc-meta-line">
+                                  <span>{kindLabel(doc.kind)}</span>
+                                  <span class="meta-dot" />
+                                  <span>{formatBytes(doc.size)}</span>
+                                  <span class="meta-dot" />
+                                  <span>{formatShortDate(doc.modified)}</span>
+                                  <span class="meta-dot" />
+                                  <span
+                                    class={`status-pill ${ocr.tone}`}
+                                    title={ocr.detail || ocr.label}
+                                  >
+                                    {ocr.label}
+                                  </span>
+                                </div>
+
+                                {doc.summary && <p class="doc-summary">{doc.summary}</p>}
+
+                                {tags.length > 0 && (
+                                  <div class="tag-row">
+                                    {tags.map((tag) => (
+                                      <button
+                                        key={tag}
+                                        type="button"
+                                        class="tag-chip"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setTagFilter(
+                                            tagFilter?.toLowerCase() === tag.toLowerCase()
+                                              ? null
+                                              : tag
+                                          );
+                                        }}
+                                      >
+                                        {tag}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+
+                              <div
+                                class="doc-card-actions"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  class="btn btn-sm"
+                                  onClick={() => void handleExportPdf(doc)}
+                                  disabled={isBusy || !canExportPdf}
+                                  title={
+                                    canExportPdf
+                                      ? "Als PDF/A-1b archivieren"
+                                      : "PDF/A-Export benötigt erkannten Text (OCR)"
+                                  }
+                                >
+                                  {busyAction === `pdf:${doc.name}` ? (
+                                    <span class="spinner" />
+                                  ) : (
+                                    <DownloadIcon size={14} />
+                                  )}
+                                  <span>PDF/A</span>
+                                </button>
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  )}
+                </section>
+
+                {/* Right Document Inspector Panel */}
+                {selectedDoc && (
+                  <aside class="inspector" aria-label="Dokumentdetails">
+                    <div class="inspector-head">
+                      <div class={`doc-icon-badge kind-${selectedDoc.kind}`}>
+                        <DocumentKindIcon kind={selectedDoc.kind} size={20} />
+                      </div>
+                      <div class="inspector-title-wrap">
+                        <h2 class="inspector-title">{selectedDoc.name}</h2>
+                        <div class="inspector-sub">
+                          {kindLabel(selectedDoc.kind)} · {formatBytes(selectedDoc.size)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class="icon-btn"
+                        onClick={() => setSelectedName(null)}
+                        title="Detailansicht schließen (Esc)"
+                        aria-label="Detailansicht schließen"
+                      >
+                        <XIcon size={16} />
+                      </button>
+                    </div>
+
+                    <div class="inspector-body">
+                      {/* Primary Actions */}
+                      <div class="inspector-actions">
+                        <button
+                          type="button"
+                          class="btn btn-primary"
+                          onClick={() => void handleExportPdf(selectedDoc)}
+                          disabled={isBusy || selectedDoc.ocr_status !== "erledigt"}
+                          title={
+                            selectedDoc.ocr_status === "erledigt"
+                              ? "Langzeit-Archiv im PDF/A-1b Format erstellen"
+                              : "Kein erkannter Text für den PDF/A-Export vorhanden"
+                          }
+                        >
+                          {busyAction === `pdf:${selectedDoc.name}` ? (
+                            <span class="spinner" />
+                          ) : (
+                            <DownloadIcon size={15} />
+                          )}
+                          <span>PDF/A archivieren</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="btn"
+                          onClick={handleCopyText}
+                          disabled={!docText.trim()}
+                          title="Erkannten Volltext kopieren"
+                        >
+                          <CopyIcon size={15} />
+                          <span>Kopieren</span>
+                        </button>
+                      </div>
+
+                      {/* Metadata */}
+                      <div class="inspector-section">
+                        <div class="inspector-section-title">Details</div>
+                        <div class="meta-grid">
+                          <div class="meta-cell">
+                            <div class="meta-cell-label">Geändert am</div>
+                            <div class="meta-cell-value">
+                              {formatDateTime(selectedDoc.modified)}
+                            </div>
+                          </div>
+                          <div class="meta-cell">
+                            <div class="meta-cell-label">Texterkennung</div>
+                            <div class="meta-cell-value">
+                              <span
+                                class={`status-pill ${ocrStatusMeta(selectedDoc.ocr_status).tone}`}
+                              >
+                                {ocrStatusMeta(selectedDoc.ocr_status).label}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                        {ocrStatusMeta(selectedDoc.ocr_status).detail && (
+                          <p class="muted-hint">
+                            {ocrStatusMeta(selectedDoc.ocr_status).detail}
+                          </p>
+                        )}
+                      </div>
+
+                      {/* AI Summary */}
+                      <div class="inspector-section">
+                        <div class="inspector-section-title">Zusammenfassung</div>
+                        {selectedDoc.summary ? (
+                          <div class="summary-box">{selectedDoc.summary}</div>
+                        ) : (
+                          <p class="muted-hint">
+                            Noch keine KI-Zusammenfassung vorhanden.{" "}
+                            {aiStatus.pending > 0
+                              ? "Wartet in der Mistral KI-Warteschlange."
+                              : "Optional unter „Mistral KI“ aktivierbar."}
+                          </p>
+                        )}
+                      </div>
+
+                      {/* Editable Tags */}
+                      <div class="inspector-section">
+                        <div class="inspector-section-title">Tags</div>
+                        {parseTags(selectedDoc.tags).length > 0 ? (
+                          <div class="editable-tags">
+                            {parseTags(selectedDoc.tags).map((tag) => (
+                              <span key={tag} class="tag-chip-removable">
+                                <span>{tag}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRemoveTag(tag)}
+                                  disabled={isBusy}
+                                  title={`Tag „${tag}“ entfernen`}
+                                  aria-label={`Tag ${tag} entfernen`}
+                                >
+                                  <XIcon size={12} />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <p class="muted-hint">Noch keine Tags vergeben.</p>
+                        )}
+                        <form class="tag-add-form" onSubmit={handleAddTag}>
+                          <input
+                            type="text"
+                            class="text-input"
+                            value={newTagInput}
+                            onInput={(e) => setNewTagInput(e.currentTarget.value)}
+                            placeholder="Neues Tag hinzufügen…"
+                            aria-label="Neues Tag hinzufügen"
+                          />
+                          <button
+                            type="submit"
+                            class="btn btn-soft"
+                            disabled={isBusy || !newTagInput.trim()}
+                          >
+                            <PlusIcon size={15} />
+                            <span>Hinzufügen</span>
+                          </button>
+                        </form>
+                      </div>
+
+                      {/* Extracted OCR / Full Text */}
+                      <div class="inspector-section">
+                        <div class="inspector-section-title">
+                          <span>Erkannter Volltext</span>
+                          {docText.trim() && (
+                            <span>{docText.trim().length.toLocaleString("de-DE")} Zeichen</span>
+                          )}
+                        </div>
+                        {loadingText ? (
+                          <p class="muted-hint">Text wird geladen…</p>
+                        ) : docText.trim() ? (
+                          <div class="ocr-preview-box">{docText}</div>
+                        ) : (
+                          <p class="muted-hint">
+                            Für dieses Dokument liegt kein extrahierter Volltext vor.
+                          </p>
+                        )}
+                      </div>
+
+                      {/* Safe index removal */}
+                      <div class="danger-zone">
+                        {!confirmRemove ? (
+                          <button
+                            type="button"
+                            class="btn btn-danger-ghost btn-sm"
+                            onClick={() => setConfirmRemove(true)}
+                            disabled={isBusy}
+                          >
+                            <TrashIcon size={14} />
+                            <span>Aus Index entfernen</span>
+                          </button>
+                        ) : (
+                          <div class="confirm-box">
+                            <div>
+                              <strong>Aus dem Suchindex entfernen?</strong>
+                              <br />
+                              Deine Originaldatei im Ablageordner wird{" "}
+                              <strong>nicht</strong> gelöscht.
+                            </div>
+                            <div class="confirm-box-actions">
+                              <button
+                                type="button"
+                                class="btn btn-danger btn-sm"
+                                onClick={handleRemoveFromIndex}
+                                disabled={isBusy}
+                              >
+                                Entfernen
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-sm"
+                                onClick={() => setConfirmRemove(false)}
+                              >
+                                Abbrechen
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </aside>
+                )}
+              </div>
+            )}
+          </>
+        )}
+
+        {/* Mistral KI View */}
+        {activeTab === "ai" && (
+          <div class="page-scroll">
+            <div class="page-inner">
+              <header class="page-header">
+                <div>
+                  <h1>Mistral KI &amp; Warteschlange</h1>
+                  <p>
+                    Automatische Verschlagwortung und Zusammenfassungen über{" "}
+                    <code>mistral-large-4</code> – mit persistenter Offline-Warteschlange.
+                  </p>
+                </div>
+                <div class="page-header-actions">
+                  {aiStatus.failed > 0 && (
+                    <button
+                      id="btn-retry-ai"
+                      type="button"
+                      class="btn"
+                      onClick={handleRetryFailed}
+                      disabled={isBusy}
+                    >
+                      <RefreshIcon size={15} />
+                      <span>Fehlgeschlagene erneut einreihen</span>
+                    </button>
+                  )}
+                  <button
+                    id="btn-process-queue"
+                    type="button"
+                    class="btn btn-primary"
+                    onClick={handleProcessQueue}
+                    disabled={isBusy || !aiStatus.has_key || aiStatus.pending === 0}
+                    title={
+                      !aiStatus.has_key
+                        ? "Bitte hinterlege zuerst deinen Mistral API-Schlüssel"
+                        : aiStatus.pending === 0
+                        ? "Aktuell keine ausstehenden Aufgaben"
+                        : "Alle ausstehenden Aufgaben jetzt verarbeiten"
+                    }
+                  >
+                    {busyAction === "queue" ? (
+                      <span class="spinner" />
+                    ) : (
+                      <SparklesIcon size={16} />
+                    )}
+                    <span>Warteschlange verarbeiten</span>
+                  </button>
+                </div>
+              </header>
+
+              <div class="kpi-grid">
+                <div class="kpi-card">
+                  <div class="kpi-label">
+                    <ClockIcon size={14} />
+                    <span>Ausstehend</span>
+                  </div>
+                  <div class={`kpi-value ${aiStatus.pending > 0 ? "warn" : ""}`}>
+                    {aiStatus.pending}
+                  </div>
+                  <div class="kpi-sub">Warten auf Verarbeitung</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">
+                    <CheckCircleIcon size={14} />
+                    <span>Erledigt</span>
+                  </div>
+                  <div class="kpi-value ok">{aiStatus.done}</div>
+                  <div class="kpi-sub">Tags &amp; Zusammenfassungen erzeugt</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">
+                    <AlertCircleIcon size={14} />
+                    <span>Fehlgeschlagen</span>
+                  </div>
+                  <div class={`kpi-value ${aiStatus.failed > 0 ? "danger" : ""}`}>
+                    {aiStatus.failed}
+                  </div>
+                  <div class="kpi-sub">Nach max. 3 Versuchen pausiert</div>
+                </div>
+              </div>
+
+              {aiMessage && <div class="info-banner">{aiMessage}</div>}
+
+              <section class="panel-card">
+                <div class="panel-card-head">
+                  <h2>Mistral API-Schlüssel</h2>
+                  <span class={`status-pill ${aiStatus.has_key ? "ok" : "warn"}`}>
+                    {aiStatus.has_key ? "Schlüssel hinterlegt" : "Nicht konfiguriert"}
+                  </span>
+                </div>
+                <p class="panel-desc">
+                  Der API-Schlüssel wird ausschließlich lokal in deinen Anwendungseinstellungen
+                  gespeichert. Ohne Internetverbindung bleiben neue Aufgaben automatisch in
+                  der Warteschlange erhalten.
+                </p>
+
+                <form class="key-form" onSubmit={handleSaveApiKey}>
+                  <div class="password-wrap">
+                    {showApiKey ? (
+                      <input
+                        id="input-api-key"
+                        type="text"
+                        class="text-input"
+                        value={apiKey}
+                        onInput={(e) => setApiKey(e.currentTarget.value)}
+                        placeholder={
+                          aiStatus.has_key
+                            ? "Neuen API-Schlüssel eingeben, um ihn zu ersetzen…"
+                            : "Mistral API-Schlüssel einfügen…"
+                        }
+                        aria-label="Mistral API-Schlüssel"
+                      />
+                    ) : (
+                      <input
+                        id="input-api-key"
+                        type="password"
+                        class="text-input"
+                        value={apiKey}
+                        onInput={(e) => setApiKey(e.currentTarget.value)}
+                        placeholder={
+                          aiStatus.has_key
+                            ? "Neuen API-Schlüssel eingeben, um ihn zu ersetzen…"
+                            : "Mistral API-Schlüssel einfügen…"
+                        }
+                        aria-label="Mistral API-Schlüssel"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      class="password-toggle"
+                      onClick={() => setShowApiKey((v) => !v)}
+                      title={showApiKey ? "Verbergen" : "Anzeigen"}
+                      aria-label={showApiKey ? "Schlüssel verbergen" : "Schlüssel anzeigen"}
+                    >
+                      {showApiKey ? <EyeOffIcon size={16} /> : <EyeIcon size={16} />}
+                    </button>
+                  </div>
+
+                  <button
+                    id="btn-save-key"
+                    type="submit"
+                    class="btn btn-primary"
+                    disabled={isBusy || !apiKey.trim()}
+                  >
+                    <KeyIcon size={15} />
+                    <span>Speichern</span>
+                  </button>
+
+                  {aiStatus.has_key && (
+                    <button
+                      type="button"
+                      class="btn btn-danger-ghost"
+                      onClick={handleClearApiKey}
+                      disabled={isBusy}
+                    >
+                      Entfernen
+                    </button>
+                  )}
+                </form>
+              </section>
+            </div>
+          </div>
+        )}
+
+        {/* System & Diagnose View */}
+        {activeTab === "diagnostics" && (
+          <div class="page-scroll">
+            <div class="page-inner">
+              <header class="page-header">
+                <div>
+                  <h1>System &amp; Diagnose</h1>
+                  <p>
+                    Selbsttest für Ablageordner, lokale Datenbank, Volltextindex, Tesseract
+                    OCR und KI-Anbindung.
+                  </p>
+                </div>
+                <div class="page-header-actions">
+                  <button
+                    id="btn-run-diag"
+                    type="button"
+                    class="btn btn-primary"
+                    onClick={runDiagnostics}
+                    disabled={isBusy}
+                  >
+                    {busyAction === "diagnostics" ? (
+                      <span class="spinner" />
+                    ) : (
+                      <RefreshIcon size={15} />
+                    )}
+                    <span>Prüfung starten</span>
+                  </button>
+                  <button
+                    id="btn-save-diag"
+                    type="button"
+                    class="btn"
+                    onClick={handleSaveReport}
+                    disabled={isBusy || !report}
+                  >
+                    <DownloadIcon size={15} />
+                    <span>JSON-Bericht speichern</span>
+                  </button>
+                </div>
+              </header>
+
+              {report ? (
+                <>
+                  <div class={`health-banner ${diagFailedCount === 0 ? "ok" : "warn"}`}>
+                    <div class="health-banner-main">
+                      {diagFailedCount === 0 ? (
+                        <CheckCircleIcon size={24} />
+                      ) : (
+                        <AlertCircleIcon size={24} />
+                      )}
+                      <div>
+                        <div class="health-banner-title">
+                          {diagFailedCount === 0
+                            ? `Alles bereit (${report.checks.length}/${report.checks.length} Prüfungen bestanden)`
+                            : `${diagFailedCount} Hinweis(e) bei ${report.checks.length} Prüfungen`}
+                        </div>
+                        <div class="health-banner-sub">
+                          Zuletzt geprüft: {formatReportTimestamp(report.timestamp)}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="check-list">
+                    {report.checks.map((check) => {
+                      const hint = diagnosticHint(check);
+                      return (
+                        <div key={check.name} class="check-card">
+                          <div class={`check-icon ${check.ok ? "ok" : "error"}`}>
+                            {check.ok ? (
+                              <CheckCircleIcon size={19} />
+                            ) : (
+                              <AlertCircleIcon size={19} />
+                            )}
+                          </div>
+                          <div class="check-body">
+                            <div class="check-name">{check.name}</div>
+                            <div class="check-detail">{check.detail}</div>
+                            {hint && (
+                              <div class="check-hint">
+                                <span>{hint.text}</span>
+                                {hint.action === "choose-folder" && (
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm btn-soft"
+                                    onClick={handleChooseAblage}
+                                  >
+                                    {hint.actionLabel}
+                                  </button>
+                                )}
+                                {hint.action === "open-ai" && (
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm btn-soft"
+                                    onClick={() => setActiveTab("ai")}
+                                  >
+                                    {hint.actionLabel}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              ) : (
+                <div class="panel-card">
+                  <p class="panel-desc">Systemprüfung wird ausgeführt…</p>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Global Drag & Drop Overlay */}
+      {isDragging && (
+        <div class="drag-overlay" role="dialog" aria-label="Dateien ablegen">
+          <div class="drag-overlay-box">
+            <div class="dropzone-icon" style={{ margin: "0 auto" }}>
+              <UploadIcon size={26} />
+            </div>
+            <h2>Dateien zum Importieren ablegen</h2>
+            <p>
+              {ablageDir
+                ? `Werden in „${folderBasename(ablageDir)}“ kopiert und direkt indexiert.`
+                : "Bitte wähle zuerst einen Ablageordner aus."}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Toast Notifications */}
+      {toasts.length > 0 && (
+        <div class="toast-stack" role="status" aria-live="polite">
+          {toasts.map((toast) => (
+            <div key={toast.id} class={`toast ${toast.tone}`}>
+              <span class="toast-msg">{toast.message}</span>
+              <button
+                type="button"
+                class="toast-close"
+                onClick={() => dismissToast(toast.id)}
+                aria-label="Meldung schließen"
+              >
+                <XIcon size={14} />
               </button>
-              {doc.tags && <div>Tags: {doc.tags}</div>}
-              {doc.summary && <div>{doc.summary}</div>}
-            </li>
+            </div>
           ))}
-        </ul>
-      </section>
-    </main>
+        </div>
+      )}
+    </div>
   );
 }
