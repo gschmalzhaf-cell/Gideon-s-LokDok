@@ -51,7 +51,25 @@ export type UpdateProgress = {
   percent: number | null;
 };
 
-export type NavTab = "documents" | "ai" | "diagnostics" | "updates";
+export type OcrStatus = {
+  available: boolean;
+  binary_found: boolean;
+  languages_ready: boolean;
+  version: string;
+  source: string;
+  binary_path: string;
+  tessdata_dir: string;
+  missing_languages: string[];
+  auto_install_supported: boolean;
+};
+
+export type OcrSetupProgress = {
+  stage: string;
+  message: string;
+  percent: number | null;
+};
+
+export type NavTab = "documents" | "ai" | "diagnostics" | "settings";
 export type KindFilter = "alle" | "bild" | "text" | "pdf";
 export type SortOption = "name" | "modified_desc" | "size_desc";
 

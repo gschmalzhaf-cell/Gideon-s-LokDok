@@ -117,7 +117,7 @@ export function ocrStatusMeta(status: string): OcrMeta {
 
 export type DiagnosticHint = {
   text: string;
-  action?: "choose-folder" | "open-ai";
+  action?: "choose-folder" | "open-ai" | "setup-ocr";
   actionLabel?: string;
 };
 
@@ -146,7 +146,9 @@ export function diagnosticHint(check: CheckEntry): DiagnosticHint | null {
   }
   if (check.name.includes("Tesseract")) {
     return {
-      text: "Installiere Tesseract OCR (mit Sprachpaket deu+eng) und füge es zum System-PATH hinzu, um gescannte Bilder automatisch auszulesen.",
+      text: "Tesseract OCR (inkl. Sprachpakete Deutsch & Englisch) kann direkt in LokDok automatisch heruntergeladen und eingerichtet werden – ohne manuelle PATH-Konfiguration.",
+      action: "setup-ocr",
+      actionLabel: "Tesseract OCR jetzt einrichten",
     };
   }
   return null;

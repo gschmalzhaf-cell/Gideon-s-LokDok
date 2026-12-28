@@ -2,7 +2,6 @@ use rusqlite::Connection;
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db;
@@ -84,29 +83,40 @@ pub fn check_index_consistency(conn: &Connection) -> CheckEntry {
     }
 }
 
-pub fn check_tesseract() -> CheckEntry {
-    match Command::new("tesseract").arg("--version").output() {
-        Ok(out) if out.status.success() => {
-            let version = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_string();
-            CheckEntry {
-                name: "OCR (Tesseract)".to_string(),
-                ok: true,
-                detail: version,
-            }
+pub fn check_tesseract_status(app: Option<&tauri::AppHandle>) -> CheckEntry {
+    let status = crate::ocr::get_status(app);
+    if status.available {
+        let origin = if status.source == "lokdok" {
+            "LokDok-integriert"
+        } else {
+            "System"
+        };
+        CheckEntry {
+            name: "OCR (Tesseract)".to_string(),
+            ok: true,
+            detail: format!("{} ({origin}, deu+eng)", status.version),
         }
-        _ => CheckEntry {
+    } else if status.binary_found {
+        CheckEntry {
             name: "OCR (Tesseract)".to_string(),
             ok: false,
-            detail: "tesseract nicht gefunden".to_string(),
-        },
+            detail: format!(
+                "{} gefunden, aber Sprachpakete fehlen: {}",
+                status.version,
+                status.missing_languages.join(", ")
+            ),
+        }
+    } else {
+        CheckEntry {
+            name: "OCR (Tesseract)".to_string(),
+            ok: false,
+            detail: "Tesseract OCR noch nicht eingerichtet".to_string(),
+        }
     }
 }
 
 pub fn run_checks(
+    app: Option<&tauri::AppHandle>,
     ablage_dir: &str,
     db_file: &Path,
     has_key: bool,
@@ -142,7 +152,7 @@ pub fn run_checks(
         ok: failed == 0,
         detail: format!("{pending} ausstehend, {failed} fehlgeschlagen"),
     });
-    checks.push(check_tesseract());
+    checks.push(check_tesseract_status(app));
     DiagnoseReport {
         timestamp: timestamp(),
         checks,
@@ -156,6 +166,7 @@ pub fn run(app: &tauri::AppHandle) -> Result<DiagnoseReport, String> {
     let conn = db::open(&db_file)?;
     let counts = db::queue_counts(&conn)?;
     Ok(run_checks(
+        Some(app),
         &ablage,
         &db_file,
         key.map(|k| !k.is_empty()).unwrap_or(false),

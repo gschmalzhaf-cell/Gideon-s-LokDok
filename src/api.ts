@@ -6,6 +6,8 @@ import type {
   AiStatus,
   DiagnoseReport,
   DocumentInfo,
+  OcrSetupProgress,
+  OcrStatus,
   SyncResult,
   UpdateInfo,
   UpdateProgress,
@@ -117,6 +119,9 @@ let demoAi: AiStatus = {
 };
 
 let demoAutoCheckUpdates = true;
+let demoAutoInstallOcr = demoModeParam() === "ocr-manual" ? false : true;
+let demoOcrAvailable =
+  demoModeParam() === "ocr" || demoModeParam() === "ocr-manual" ? false : true;
 
 export const api = {
   async getAblageDir(): Promise<string> {
@@ -321,8 +326,10 @@ export const api = {
           },
           {
             name: "OCR (Tesseract)",
-            ok: true,
-            detail: "tesseract 5.4.1",
+            ok: demoOcrAvailable,
+            detail: demoOcrAvailable
+              ? "tesseract 5.5.6 (LokDok-integriert, deu+eng)"
+              : "Tesseract OCR noch nicht eingerichtet",
           },
         ],
       };
@@ -345,11 +352,11 @@ export const api = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (isDemoMode()) return "0.3.0";
+    if (isDemoMode()) return "0.4.0";
     try {
       return await invoke<string>("get_app_version");
     } catch {
-      return "0.3.0";
+      return "0.4.0";
     }
   },
 
@@ -370,37 +377,139 @@ export const api = {
     await invoke("set_auto_check_updates", { enabled });
   },
 
+  async getOcrStatus(): Promise<OcrStatus> {
+    if (isDemoMode()) {
+      return demoOcrAvailable
+        ? {
+            available: true,
+            binary_found: true,
+            languages_ready: true,
+            version: "tesseract 5.5.6",
+            source: "lokdok",
+            binary_path: "AppData\\de.gideon.lokdok\\tesseract\\tesseract.exe",
+            tessdata_dir: "AppData\\de.gideon.lokdok\\tesseract\\tessdata",
+            missing_languages: [],
+            auto_install_supported: true,
+          }
+        : {
+            available: false,
+            binary_found: false,
+            languages_ready: false,
+            version: "",
+            source: "missing",
+            binary_path: "",
+            tessdata_dir: "",
+            missing_languages: ["deu", "eng"],
+            auto_install_supported: true,
+          };
+    }
+    return invoke<OcrStatus>("get_ocr_status");
+  },
+
+  async getAutoInstallOcr(): Promise<boolean> {
+    if (isDemoMode()) return demoAutoInstallOcr;
+    try {
+      return await invoke<boolean>("get_auto_install_ocr");
+    } catch {
+      return true;
+    }
+  },
+
+  async setAutoInstallOcr(enabled: boolean): Promise<void> {
+    if (isDemoMode()) {
+      demoAutoInstallOcr = enabled;
+      return;
+    }
+    await invoke("set_auto_install_ocr", { enabled });
+  },
+
+  async setupTesseractOcr(
+    onDemoProgress?: (p: OcrSetupProgress) => void
+  ): Promise<OcrStatus> {
+    if (isDemoMode()) {
+      const steps: OcrSetupProgress[] = [
+        {
+          stage: "downloading_tesseract",
+          message: "Lade Tesseract OCR für Windows herunter…",
+          percent: 32,
+        },
+        {
+          stage: "installing_tesseract",
+          message: "Installiere Tesseract OCR lokal in LokDok…",
+          percent: 64,
+        },
+        {
+          stage: "downloading_languages",
+          message: "Lade Sprachpaket Deutsch (deu) & Englisch (eng) herunter…",
+          percent: 88,
+        },
+        {
+          stage: "done",
+          message: "Tesseract OCR (Deutsch & Englisch) ist einsatzbereit.",
+          percent: 100,
+        },
+      ];
+      for (const step of steps) {
+        onDemoProgress?.(step);
+        await new Promise((r) => window.setTimeout(r, 140));
+      }
+      demoOcrAvailable = true;
+      return this.getOcrStatus();
+    }
+    return invoke<OcrStatus>("setup_tesseract_ocr");
+  },
+
+  async reprocessFailedOcr(): Promise<number> {
+    if (isDemoMode()) return 0;
+    return invoke<number>("reprocess_failed_ocr");
+  },
+
+  async listenOcrProgress(
+    handler: (progress: OcrSetupProgress) => void
+  ): Promise<() => void> {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    try {
+      return await listen<OcrSetupProgress>("ocr-setup-progress", (event) => {
+        handler(event.payload);
+      });
+    } catch {
+      return () => {};
+    }
+  },
+
   async checkForUpdate(): Promise<UpdateInfo> {
     if (isDemoMode()) {
       const simulateAvailable = demoModeParam() === "update";
       return simulateAvailable
         ? {
-            current_version: "0.3.0",
-            latest_version: "0.4.0",
+            current_version: "0.4.0",
+            latest_version: "0.5.0",
             update_available: true,
-            release_title: "Gideon's LokDok v0.4.0 – PDF-Textextraktion & Vorschau",
+            release_title: "Gideon's LokDok v0.5.0 – PDF-Textextraktion & Vorschau",
             release_notes:
-              "## Neu in v0.4.0\n- Volltextextraktion für digitale PDFs\n- Direkte Bildvorschau im Detail-Inspektor\n- Verbesserte Suchtreffer-Hervorhebung",
+              "## Neu in v0.5.0\n- Volltextextraktion für digitale PDFs\n- Direkte Bildvorschau im Detail-Inspektor\n- Verbesserte Suchtreffer-Hervorhebung",
+            release_url:
+              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/tag/v0.5.0",
+            installer_name: "LokDok_0.5.0_x64-setup.exe",
+            installer_url:
+              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/download/v0.5.0/LokDok_0.5.0_x64-setup.exe",
+            installer_size: 5_480_200,
+            published_at: "2026-12-28T22:00:00Z",
+          }
+        : {
+            current_version: "0.4.0",
+            latest_version: "0.4.0",
+            update_available: false,
+            release_title: "Gideon's LokDok v0.4.0 – Automatisches Tesseract OCR",
+            release_notes: "Du verwendest bereits die neueste Version.",
             release_url:
               "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/tag/v0.4.0",
             installer_name: "LokDok_0.4.0_x64-setup.exe",
             installer_url:
               "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/download/v0.4.0/LokDok_0.4.0_x64-setup.exe",
-            installer_size: 5_480_200,
-            published_at: "2026-12-28T22:00:00Z",
-          }
-        : {
-            current_version: "0.3.0",
-            latest_version: "0.3.0",
-            update_available: false,
-            release_title: "Gideon's LokDok v0.3.0 – Integrierte Update-Funktion",
-            release_notes: "Du verwendest bereits die neueste Version.",
-            release_url:
-              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/tag/v0.3.0",
-            installer_name: "LokDok_0.3.0_x64-setup.exe",
-            installer_url:
-              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/download/v0.3.0/LokDok_0.3.0_x64-setup.exe",
-            installer_size: 5_246_140,
+            installer_size: 5_320_000,
             published_at: "2026-12-28T22:00:00Z",
           };
     }

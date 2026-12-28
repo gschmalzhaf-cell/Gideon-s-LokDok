@@ -30,6 +30,7 @@ import {
   PlusIcon,
   RefreshIcon,
   SearchIcon,
+  SettingsIcon,
   ShieldIcon,
   SparklesIcon,
   TagIcon,
@@ -43,6 +44,8 @@ import type {
   DocumentInfo,
   KindFilter,
   NavTab,
+  OcrSetupProgress,
+  OcrStatus,
   SortOption,
   ToastItem,
   ToastTone,
@@ -51,7 +54,7 @@ import type {
 } from "./types";
 
 export function App() {
-  const [appVersion, setAppVersion] = useState("0.3.0");
+  const [appVersion, setAppVersion] = useState("0.4.0");
   const [activeTab, setActiveTab] = useState<NavTab>("documents");
   const [ablageDir, setAblageDir] = useState("");
   const [documents, setDocuments] = useState<DocumentInfo[]>([]);
@@ -85,12 +88,19 @@ export function App() {
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
 
+  const [ocrStatus, setOcrStatus] = useState<OcrStatus | null>(null);
+  const [autoInstallOcr, setAutoInstallOcr] = useState(true);
+  const [ocrInstalling, setOcrInstalling] = useState(false);
+  const [ocrProgress, setOcrProgress] = useState<OcrSetupProgress | null>(null);
+  const [ocrError, setOcrError] = useState("");
+
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const toastIdRef = useRef(1);
+  const ocrSetupRunningRef = useRef(false);
 
   const pushToast = useCallback((tone: ToastTone, message: string) => {
     const id = toastIdRef.current++;
@@ -129,6 +139,64 @@ export function App() {
     void refreshAll();
   }, [refreshAll]);
 
+  const refreshOcrStatus = useCallback(async () => {
+    try {
+      const status = await api.getOcrStatus();
+      setOcrStatus(status);
+      return status;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const setupOcr = useCallback(
+    async (silentOnFailure = false) => {
+      if (ocrSetupRunningRef.current) return;
+      ocrSetupRunningRef.current = true;
+      setOcrInstalling(true);
+      setOcrError("");
+      setOcrProgress({
+        stage: "checking",
+        message: "Bereite Tesseract OCR (Deutsch & Englisch) vor…",
+        percent: 5,
+      });
+      try {
+        const status = await api.setupTesseractOcr((p) => setOcrProgress(p));
+        setOcrStatus(status);
+        setOcrError("");
+        let reprocessed = 0;
+        try {
+          reprocessed = await api.reprocessFailedOcr();
+        } catch {
+          // Optional post-install reprocess
+        }
+        await refreshAll();
+        try {
+          setReport(await api.runDiagnostics());
+        } catch {
+          // Optional diagnostics refresh
+        }
+        pushToast(
+          "success",
+          reprocessed > 0
+            ? `Tesseract OCR (deu + eng) eingerichtet und ${reprocessed} Bild(er) nachträglich ausgelesen.`
+            : "Tesseract OCR (Deutsch & Englisch) ist jetzt einsatzbereit."
+        );
+      } catch (e) {
+        const msg = String(e);
+        setOcrError(msg);
+        if (!silentOnFailure) {
+          pushToast("error", msg);
+        }
+      } finally {
+        ocrSetupRunningRef.current = false;
+        setOcrInstalling(false);
+        setOcrProgress(null);
+      }
+    },
+    [pushToast, refreshAll]
+  );
+
   const checkForUpdates = useCallback(
     async (silent = false) => {
       if (!silent) {
@@ -161,25 +229,34 @@ export function App() {
     [pushToast]
   );
 
-  // Load app version, update preference, and perform silent background update check if enabled
+  // Load app version, preferences, check OCR (auto-install if missing & enabled), and check updates
   useEffect(() => {
     let active = true;
     void (async () => {
-      const [ver, autoCheck] = await Promise.all([
+      const [ver, autoUpdate, autoOcr, ocr] = await Promise.all([
         api.getAppVersion(),
         api.getAutoCheckUpdates(),
+        api.getAutoInstallOcr(),
+        api.getOcrStatus().catch(() => null),
       ]);
       if (!active) return;
       setAppVersion(ver);
-      setAutoCheckUpdates(autoCheck);
-      if (autoCheck) {
+      setAutoCheckUpdates(autoUpdate);
+      setAutoInstallOcr(autoOcr);
+      if (ocr) {
+        setOcrStatus(ocr);
+        if (!ocr.available && autoOcr && ocr.auto_install_supported) {
+          void setupOcr(true);
+        }
+      }
+      if (autoUpdate) {
         void checkForUpdates(true);
       }
     })();
     return () => {
       active = false;
     };
-  }, [checkForUpdates]);
+  }, [checkForUpdates, setupOcr]);
 
   // Listen for streaming update installer download progress
   useEffect(() => {
@@ -187,6 +264,21 @@ export function App() {
     void api
       .listenUpdateProgress((progress) => {
         setUpdateProgress(progress);
+      })
+      .then((unlisten) => {
+        cleanup = unlisten;
+      });
+    return () => {
+      cleanup?.();
+    };
+  }, []);
+
+  // Listen for OCR auto-setup progress events
+  useEffect(() => {
+    let cleanup: (() => void) | null = null;
+    void api
+      .listenOcrProgress((progress) => {
+        setOcrProgress(progress);
       })
       .then((unlisten) => {
         cleanup = unlisten;
@@ -706,8 +798,53 @@ export function App() {
     }
   };
 
+  const handleToggleAutoInstallOcr = async () => {
+    const next = !autoInstallOcr;
+    setAutoInstallOcr(next);
+    try {
+      await api.setAutoInstallOcr(next);
+      pushToast(
+        "info",
+        next
+          ? "Automatischer Tesseract-OCR-Download beim Start aktiviert."
+          : "Automatischer Tesseract-OCR-Download beim Start deaktiviert."
+      );
+      if (next && ocrStatus && !ocrStatus.available && ocrStatus.auto_install_supported) {
+        void setupOcr(false);
+      }
+    } catch (e) {
+      setAutoInstallOcr(!next);
+      pushToast("error", String(e));
+    }
+  };
+
+  const handleReprocessFailedOcr = async () => {
+    setBusyAction("reprocess-ocr");
+    try {
+      const count = await api.reprocessFailedOcr();
+      await refreshAll();
+      pushToast(
+        "success",
+        count > 0
+          ? `${count} gescannte(s) Bild(er) erfolgreich mit OCR nachbearbeitet.`
+          : "Keine fehlgeschlagenen Bild-OCR-Einträge vorhanden."
+      );
+    } catch (e) {
+      pushToast("error", String(e));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const isBusy = busyAction !== null;
   const diagFailedCount = report ? report.checks.filter((c) => !c.ok).length : 0;
+  const failedImageOcrCount = useMemo(
+    () =>
+      documents.filter(
+        (d) => d.kind === "bild" && d.ocr_status.startsWith("fehler:")
+      ).length,
+    [documents]
+  );
 
   return (
     <div class="app-shell">
@@ -791,26 +928,33 @@ export function App() {
           </button>
 
           <button
-            id="nav-updates"
+            id="nav-settings"
             type="button"
-            class={`nav-item ${activeTab === "updates" ? "active" : ""}`}
+            class={`nav-item ${activeTab === "settings" ? "active" : ""}`}
             onClick={() => {
-              setActiveTab("updates");
+              setActiveTab("settings");
+              void refreshOcrStatus();
               if (!updateInfo && !updateError && busyAction !== "update-check") {
                 void checkForUpdates(false);
               }
             }}
           >
-            <ArrowUpCircleIcon size={17} />
-            <span class="nav-item-label">Updates</span>
-            {updateInfo?.update_available && (
+            <SettingsIcon size={17} />
+            <span class="nav-item-label">Einstellungen</span>
+            {updateInfo?.update_available ? (
               <span
                 class="nav-badge ok"
                 title={`Version v${updateInfo.latest_version} verfügbar`}
               >
                 Neu
               </span>
-            )}
+            ) : ocrInstalling ? (
+              <span class="spinner" aria-label="OCR wird eingerichtet" />
+            ) : ocrStatus && !ocrStatus.available ? (
+              <span class="nav-badge warn" title="Tesseract OCR noch nicht eingerichtet">
+                OCR
+              </span>
+            ) : null}
           </button>
         </nav>
 
@@ -913,9 +1057,31 @@ export function App() {
 
       {/* Main Content */}
       <main class="main-area">
+        {ocrInstalling && ocrProgress && (
+          <div class="ocr-setup-banner" role="status" aria-live="polite">
+            <div class="ocr-setup-banner-row">
+              <div class="ocr-setup-banner-main">
+                <span class="spinner" />
+                <span>{ocrProgress.message}</span>
+              </div>
+              {ocrProgress.percent !== null && (
+                <span>
+                  <strong>{ocrProgress.percent} %</strong>
+                </span>
+              )}
+            </div>
+            <div class="progress-track">
+              <div
+                class="progress-fill"
+                style={{ width: `${ocrProgress.percent ?? 15}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {updateInfo?.update_available &&
           !updateBannerDismissed &&
-          activeTab !== "updates" && (
+          activeTab !== "settings" && (
             <div class="update-top-banner" role="status">
               <div class="update-top-banner-main">
                 <ArrowUpCircleIcon size={16} />
@@ -929,7 +1095,7 @@ export function App() {
                   id="btn-banner-open-updates"
                   type="button"
                   class="btn btn-primary btn-sm"
-                  onClick={() => setActiveTab("updates")}
+                  onClick={() => setActiveTab("settings")}
                 >
                   Details &amp; Installieren
                 </button>
@@ -1743,6 +1909,26 @@ export function App() {
                                     {hint.actionLabel}
                                   </button>
                                 )}
+                                {hint.action === "setup-ocr" && (
+                                  <button
+                                    id="btn-diag-setup-ocr"
+                                    type="button"
+                                    class="btn btn-sm btn-primary"
+                                    onClick={() => void setupOcr(false)}
+                                    disabled={ocrInstalling}
+                                  >
+                                    {ocrInstalling ? (
+                                      <span class="spinner" />
+                                    ) : (
+                                      <DownloadIcon size={14} />
+                                    )}
+                                    <span>
+                                      {ocrInstalling
+                                        ? "Wird eingerichtet…"
+                                        : hint.actionLabel}
+                                    </span>
+                                  </button>
+                                )}
                               </div>
                             )}
                           </div>
@@ -1760,185 +1946,354 @@ export function App() {
           </div>
         )}
 
-        {/* Updates View */}
-        {activeTab === "updates" && (
+        {/* Settings View: OCR (Tesseract) + Programm-Updates */}
+        {activeTab === "settings" && (
           <div class="page-scroll">
             <div class="page-inner">
               <header class="page-header">
                 <div>
-                  <h1>Programm-Updates</h1>
+                  <h1>Einstellungen</h1>
                   <p>
-                    Aktuell installiert: <strong>v{appVersion}</strong>. Updates werden
-                    direkt über offizielle GitHub Releases bereitgestellt.
+                    Lokale OCR-Texterkennung (Tesseract) und automatische Programm-Updates
+                    verwalten. Installierte Version: <strong>v{appVersion}</strong>.
                   </p>
                 </div>
-                <div class="page-header-actions">
+              </header>
+
+              {/* Section 1: Tesseract OCR */}
+              <div class="settings-section-title">Texterkennung (OCR)</div>
+
+              <section class="panel-card">
+                <div class="panel-card-head">
+                  <h2>Tesseract OCR (Deutsch &amp; Englisch)</h2>
+                  {ocrInstalling ? (
+                    <span class="status-pill warn">Wird eingerichtet…</span>
+                  ) : ocrStatus?.available ? (
+                    <span class="status-pill ok">Bereit (deu + eng)</span>
+                  ) : (
+                    <span class="status-pill warn">Noch nicht eingerichtet</span>
+                  )}
+                </div>
+
+                <p class="panel-desc">
+                  LokDok lädt bei Bedarf das offizielle Tesseract-OCR-Paket inklusive der
+                  Sprachpakete <code>deu</code> und <code>eng</code> lokal in dein
+                  App-Verzeichnis herunter – ohne Admin-Rechte und ohne System-PATH.
+                </p>
+
+                {ocrStatus?.available && (
+                  <div class="update-meta-row">
+                    <span>
+                      <strong>{ocrStatus.version}</strong>
+                    </span>
+                    <span class="meta-dot" />
+                    <span>
+                      {ocrStatus.source === "lokdok"
+                        ? "Direkt in LokDok verwaltet"
+                        : "System-Installation erkannt"}
+                    </span>
+                  </div>
+                )}
+
+                {ocrStatus && !ocrStatus.available && ocrStatus.binary_found && (
+                  <div class="info-banner">
+                    Tesseract ({ocrStatus.version}) wurde gefunden, es fehlen nur noch die
+                    Sprachpakete: <strong>{ocrStatus.missing_languages.join(", ")}</strong>.
+                  </div>
+                )}
+
+                {ocrError && (
+                  <div class="health-banner warn">
+                    <div class="health-banner-main">
+                      <AlertCircleIcon size={20} />
+                      <div>
+                        <div class="health-banner-title">
+                          OCR-Einrichtung fehlgeschlagen
+                        </div>
+                        <div class="health-banner-sub">{ocrError}</div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {ocrInstalling && ocrProgress && (
+                  <div
+                    class="update-progress-wrap"
+                    role="progressbar"
+                    aria-valuenow={ocrProgress.percent ?? undefined}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
+                    <div class="update-progress-meta">
+                      <span>{ocrProgress.message}</span>
+                      {ocrProgress.percent !== null && (
+                        <span>{ocrProgress.percent} %</span>
+                      )}
+                    </div>
+                    <div class="progress-track">
+                      <div
+                        class="progress-fill"
+                        style={{ width: `${ocrProgress.percent ?? 15}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div class="update-actions-row">
+                  {!ocrStatus?.available ? (
+                    <button
+                      id="btn-setup-ocr"
+                      type="button"
+                      class="btn btn-primary"
+                      onClick={() => void setupOcr(false)}
+                      disabled={ocrInstalling}
+                    >
+                      {ocrInstalling ? (
+                        <span class="spinner" />
+                      ) : (
+                        <DownloadIcon size={16} />
+                      )}
+                      <span>
+                        {ocrInstalling
+                          ? "Wird heruntergeladen…"
+                          : "Tesseract OCR herunterladen & einrichten"}
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      id="btn-refresh-ocr"
+                      type="button"
+                      class="btn"
+                      onClick={() => void refreshOcrStatus()}
+                      disabled={isBusy || ocrInstalling}
+                    >
+                      <RefreshIcon size={15} />
+                      <span>Status erneut prüfen</span>
+                    </button>
+                  )}
+
+                  {ocrStatus?.available && failedImageOcrCount > 0 && (
+                    <button
+                      id="btn-reprocess-ocr"
+                      type="button"
+                      class="btn btn-soft"
+                      onClick={handleReprocessFailedOcr}
+                      disabled={isBusy || ocrInstalling}
+                    >
+                      {busyAction === "reprocess-ocr" ? (
+                        <span class="spinner" />
+                      ) : (
+                        <RefreshIcon size={15} />
+                      )}
+                      <span>
+                        {failedImageOcrCount} fehlgeschlagene Bild(er) jetzt auslesen
+                      </span>
+                    </button>
+                  )}
+                </div>
+
+                <div class="toggle-row" style={{ paddingTop: "8px", borderTop: "1px solid var(--border)" }}>
+                  <div class="toggle-text">
+                    <div class="toggle-title">
+                      Fehlendes Tesseract OCR beim Programmstart automatisch herunterladen
+                    </div>
+                    <p class="panel-desc">
+                      Richtet Tesseract und die Sprachpakete Deutsch &amp; Englisch beim
+                      Start automatisch im Hintergrund ein, falls noch nicht vorhanden.
+                    </p>
+                  </div>
+                  <button
+                    id="toggle-auto-ocr"
+                    type="button"
+                    role="switch"
+                    aria-checked={autoInstallOcr}
+                    aria-label="Automatischer Tesseract-OCR-Download beim Programmstart"
+                    class={`toggle-switch ${autoInstallOcr ? "on" : ""}`}
+                    onClick={handleToggleAutoInstallOcr}
+                  >
+                    <span class="toggle-thumb" />
+                  </button>
+                </div>
+              </section>
+
+              {/* Section 2: Programm-Updates */}
+              <div class="settings-section-title">Programm-Updates</div>
+
+              <section class="panel-card">
+                <div class="panel-card-head">
+                  <h2>Gideon's LokDok aktualisieren</h2>
                   <button
                     id="btn-check-updates"
                     type="button"
-                    class="btn btn-primary"
+                    class="btn btn-primary btn-sm"
                     onClick={() => void checkForUpdates(false)}
                     disabled={isBusy}
                   >
                     {busyAction === "update-check" ? (
                       <span class="spinner" />
                     ) : (
-                      <RefreshIcon size={15} />
+                      <RefreshIcon size={14} />
                     )}
                     <span>Nach Updates suchen</span>
                   </button>
                 </div>
-              </header>
 
-              {updateError && (
-                <div class="health-banner warn">
-                  <div class="health-banner-main">
-                    <AlertCircleIcon size={22} />
-                    <div>
-                      <div class="health-banner-title">
-                        Update-Prüfung derzeit nicht möglich
+                {updateError && (
+                  <div class="health-banner warn">
+                    <div class="health-banner-main">
+                      <AlertCircleIcon size={20} />
+                      <div>
+                        <div class="health-banner-title">
+                          Update-Prüfung derzeit nicht möglich
+                        </div>
+                        <div class="health-banner-sub">{updateError}</div>
                       </div>
-                      <div class="health-banner-sub">{updateError}</div>
                     </div>
                   </div>
-                </div>
-              )}
+                )}
 
-              {updateInfo?.update_available ? (
-                <section class="update-release-card">
-                  <div class="panel-card-head">
-                    <div class="update-version-row">
-                      <span class="status-pill ok">Neu verfügbar</span>
-                      <h2>{updateInfo.release_title}</h2>
+                {updateInfo?.update_available ? (
+                  <div class="update-release-card">
+                    <div class="panel-card-head">
+                      <div class="update-version-row">
+                        <span class="status-pill ok">Neu verfügbar</span>
+                        <h2>{updateInfo.release_title}</h2>
+                      </div>
+                      <span class="version-pill">
+                        v{updateInfo.current_version} → v{updateInfo.latest_version}
+                      </span>
                     </div>
-                    <span class="version-pill">
-                      v{updateInfo.current_version} → v{updateInfo.latest_version}
-                    </span>
-                  </div>
 
-                  <div class="update-meta-row">
-                    {updateInfo.published_at && (
-                      <span>Veröffentlicht: {formatIsoDate(updateInfo.published_at)}</span>
-                    )}
-                    {updateInfo.installer_name && (
-                      <>
-                        <span class="meta-dot" />
-                        <span>{updateInfo.installer_name}</span>
-                      </>
-                    )}
-                    {updateInfo.installer_size && (
-                      <>
-                        <span class="meta-dot" />
-                        <span>{formatBytes(updateInfo.installer_size)}</span>
-                      </>
-                    )}
-                  </div>
+                    <div class="update-meta-row">
+                      {updateInfo.published_at && (
+                        <span>Veröffentlicht: {formatIsoDate(updateInfo.published_at)}</span>
+                      )}
+                      {updateInfo.installer_name && (
+                        <>
+                          <span class="meta-dot" />
+                          <span>{updateInfo.installer_name}</span>
+                        </>
+                      )}
+                      {updateInfo.installer_size && (
+                        <>
+                          <span class="meta-dot" />
+                          <span>{formatBytes(updateInfo.installer_size)}</span>
+                        </>
+                      )}
+                    </div>
 
-                  {updateInfo.release_notes && (
-                    <div class="release-notes-box">{updateInfo.release_notes}</div>
-                  )}
+                    {updateInfo.release_notes && (
+                      <div class="release-notes-box">{updateInfo.release_notes}</div>
+                    )}
 
-                  {updateProgress && (
-                    <div class="update-progress-wrap" role="progressbar" aria-valuenow={updateProgress.percent ?? undefined} aria-valuemin={0} aria-valuemax={100}>
-                      <div class="update-progress-meta">
-                        <span>
-                          {updateProgress.percent === 100
-                            ? "Download abgeschlossen – Installer wird gestartet…"
-                            : "Installer wird heruntergeladen…"}
+                    {updateProgress && (
+                      <div
+                        class="update-progress-wrap"
+                        role="progressbar"
+                        aria-valuenow={updateProgress.percent ?? undefined}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                      >
+                        <div class="update-progress-meta">
+                          <span>
+                            {updateProgress.percent === 100
+                              ? "Download abgeschlossen – Installer wird gestartet…"
+                              : "Installer wird heruntergeladen…"}
+                          </span>
+                          <span>
+                            {updateProgress.percent !== null
+                              ? `${updateProgress.percent} % · `
+                              : ""}
+                            {formatBytes(updateProgress.downloaded)}
+                            {updateProgress.total
+                              ? ` / ${formatBytes(updateProgress.total)}`
+                              : ""}
+                          </span>
+                        </div>
+                        <div class="progress-track">
+                          <div
+                            class="progress-fill"
+                            style={{ width: `${updateProgress.percent ?? 15}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div class="update-actions-row">
+                      {updateInfo.installer_url && updateInfo.installer_name ? (
+                        <button
+                          id="btn-install-update"
+                          type="button"
+                          class="btn btn-primary"
+                          onClick={handleDownloadAndInstall}
+                          disabled={isBusy}
+                        >
+                          {busyAction === "update-install" ? (
+                            <span class="spinner" />
+                          ) : (
+                            <DownloadIcon size={16} />
+                          )}
+                          <span>Herunterladen &amp; installieren</span>
+                        </button>
+                      ) : (
+                        <span class="muted-hint">
+                          Für dieses Release wird der Windows-Installer ggf. noch erstellt.
                         </span>
-                        <span>
-                          {updateProgress.percent !== null ? `${updateProgress.percent} % · ` : ""}
-                          {formatBytes(updateProgress.downloaded)}
-                          {updateProgress.total ? ` / ${formatBytes(updateProgress.total)}` : ""}
-                        </span>
-                      </div>
-                      <div class="progress-track">
-                        <div
-                          class="progress-fill"
-                          style={{ width: `${updateProgress.percent ?? 15}%` }}
-                        />
-                      </div>
-                    </div>
-                  )}
+                      )}
 
-                  <div class="update-actions-row">
-                    {updateInfo.installer_url && updateInfo.installer_name ? (
                       <button
-                        id="btn-install-update"
+                        id="btn-open-release-github"
                         type="button"
-                        class="btn btn-primary"
-                        onClick={handleDownloadAndInstall}
+                        class="btn"
+                        onClick={() => void handleOpenReleasePage(updateInfo.release_url)}
                         disabled={isBusy}
                       >
-                        {busyAction === "update-install" ? (
-                          <span class="spinner" />
-                        ) : (
-                          <DownloadIcon size={16} />
-                        )}
-                        <span>Herunterladen &amp; installieren</span>
+                        <ExternalLinkIcon size={15} />
+                        <span>Release auf GitHub öffnen</span>
                       </button>
-                    ) : (
-                      <span class="muted-hint">
-                        Für dieses Release wird der Windows-Installer ggf. noch erstellt.
-                      </span>
-                    )}
-
-                    <button
-                      id="btn-open-release-github"
-                      type="button"
-                      class="btn"
-                      onClick={() => void handleOpenReleasePage(updateInfo.release_url)}
-                      disabled={isBusy}
-                    >
-                      <ExternalLinkIcon size={15} />
-                      <span>Release auf GitHub öffnen</span>
-                    </button>
-                  </div>
-                </section>
-              ) : updateInfo ? (
-                <div class="health-banner ok">
-                  <div class="health-banner-main">
-                    <CheckCircleIcon size={24} />
-                    <div>
-                      <div class="health-banner-title">
-                        Gideon's LokDok ist auf dem neuesten Stand (v{updateInfo.current_version})
-                      </div>
-                      <div class="health-banner-sub">
-                        {updateCheckedAt
-                          ? `Zuletzt geprüft: ${formatDateTime(updateCheckedAt)}`
-                          : "Aktuellste Version installiert"}
-                      </div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onClick={() => void handleOpenReleasePage(updateInfo.release_url)}
-                  >
-                    <ExternalLinkIcon size={14} />
-                    <span>GitHub Releases</span>
-                  </button>
-                </div>
-              ) : !updateError ? (
-                <div class="panel-card">
+                ) : updateInfo ? (
+                  <div class="health-banner ok">
+                    <div class="health-banner-main">
+                      <CheckCircleIcon size={22} />
+                      <div>
+                        <div class="health-banner-title">
+                          Gideon's LokDok ist auf dem neuesten Stand (v
+                          {updateInfo.current_version})
+                        </div>
+                        <div class="health-banner-sub">
+                          {updateCheckedAt
+                            ? `Zuletzt geprüft: ${formatDateTime(updateCheckedAt)}`
+                            : "Aktuellste Version installiert"}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onClick={() => void handleOpenReleasePage(updateInfo.release_url)}
+                    >
+                      <ExternalLinkIcon size={14} />
+                      <span>GitHub Releases</span>
+                    </button>
+                  </div>
+                ) : !updateError ? (
                   <p class="panel-desc">
                     {busyAction === "update-check"
                       ? "Suche nach neuen Versionen auf GitHub…"
                       : "Klicke auf „Nach Updates suchen“, um zu prüfen, ob eine neuere Version verfügbar ist."}
                   </p>
-                </div>
-              ) : null}
+                ) : null}
 
-              <section class="panel-card">
-                <div class="toggle-row">
+                <div class="toggle-row" style={{ paddingTop: "8px", borderTop: "1px solid var(--border)" }}>
                   <div class="toggle-text">
                     <div class="toggle-title">
                       Beim Programmstart automatisch nach Updates suchen
                     </div>
                     <p class="panel-desc">
-                      Prüft einmalig im Hintergrund nur die öffentliche GitHub-Release-Version.
-                      Es werden keine Dokumente oder persönlichen Daten übertragen – offline
-                      entsteht kein Fehler.
+                      Prüft einmalig im Hintergrund nur die öffentliche
+                      GitHub-Release-Version. Offline entsteht kein Fehler.
                     </p>
                   </div>
                   <button

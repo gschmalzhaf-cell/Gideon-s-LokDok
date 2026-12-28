@@ -430,6 +430,20 @@ pub fn retry_failed_tasks(conn: &Connection) -> Result<usize, String> {
     Ok(updated)
 }
 
+pub fn failed_ocr_paths(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT path FROM documents WHERE kind = 'bild' AND ocr_status LIKE 'fehler:%'")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
