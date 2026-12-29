@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { api } from "./api";
+import { api, isDemoMode } from "./api";
 import {
+  aiTaskLabel,
+  aiTaskStatusMeta,
   diagnosticHint,
   folderBasename,
   formatBytes,
@@ -9,6 +11,7 @@ import {
   formatReportTimestamp,
   formatShortDate,
   kindLabel,
+  logLineLevel,
   ocrStatusMeta,
   parseTags,
 } from "./format";
@@ -17,6 +20,8 @@ import {
   AlertCircleIcon,
   ArrowUpCircleIcon,
   CheckCircleIcon,
+  CheckIcon,
+  ChevronDownIcon,
   ClockIcon,
   CopyIcon,
   DocumentKindIcon,
@@ -34,14 +39,17 @@ import {
   ShieldIcon,
   SparklesIcon,
   TagIcon,
+  TerminalIcon,
   TrashIcon,
   UploadIcon,
   XIcon,
 } from "./icons";
 import type {
   AiStatus,
+  AiTaskInfo,
   DiagnoseReport,
   DocumentInfo,
+  DocumentPreview,
   KindFilter,
   NavTab,
   OcrSetupProgress,
@@ -52,9 +60,10 @@ import type {
   UpdateInfo,
   UpdateProgress,
 } from "./types";
+import { ViewerModal } from "./ViewerModal";
 
 export function App() {
-  const [appVersion, setAppVersion] = useState("0.4.0");
+  const [appVersion, setAppVersion] = useState("0.5.0");
   const [activeTab, setActiveTab] = useState<NavTab>("documents");
   const [ablageDir, setAblageDir] = useState("");
   const [documents, setDocuments] = useState<DocumentInfo[]>([]);
@@ -66,9 +75,15 @@ export function App() {
 
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [docText, setDocText] = useState<string>("");
+  const [docTextError, setDocTextError] = useState<string>("");
   const [loadingText, setLoadingText] = useState(false);
   const [newTagInput, setNewTagInput] = useState("");
   const [confirmRemove, setConfirmRemove] = useState(false);
+
+  const [viewerDocName, setViewerDocName] = useState<string | null>(null);
+  const [viewerPreview, setViewerPreview] = useState<DocumentPreview | null>(null);
+  const [viewerLoading, setViewerLoading] = useState(false);
+  const [viewerError, setViewerError] = useState("");
 
   const [apiKey, setApiKey] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
@@ -78,9 +93,13 @@ export function App() {
     done: 0,
     failed: 0,
   });
+  const [aiTasks, setAiTasks] = useState<AiTaskInfo[]>([]);
+  const [aiTasksError, setAiTasksError] = useState("");
   const [aiMessage, setAiMessage] = useState("");
 
   const [report, setReport] = useState<DiagnoseReport | null>(null);
+  const [protocolCopied, setProtocolCopied] = useState(false);
+  const [logsExpanded, setLogsExpanded] = useState(true);
   const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateError, setUpdateError] = useState("");
@@ -114,13 +133,24 @@ export function App() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const refreshAiTasks = useCallback(async () => {
+    try {
+      const tasks = await api.getAiQueueTasks();
+      setAiTasks(tasks);
+      setAiTasksError("");
+    } catch (e) {
+      setAiTasksError(String(e));
+    }
+  }, []);
+
   const refreshAiStatus = useCallback(async () => {
     try {
       setAiStatus(await api.getAiStatus());
     } catch {
       // Optional status polling does not block the workspace.
     }
-  }, []);
+    await refreshAiTasks();
+  }, [refreshAiTasks]);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -313,9 +343,13 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        setViewerDocName(null);
         setActiveTab("documents");
         window.setTimeout(() => searchInputRef.current?.focus(), 0);
       } else if (e.key === "Escape") {
+        if (viewerDocName) {
+          return;
+        }
         if (confirmRemove) {
           setConfirmRemove(false);
         } else if (selectedName) {
@@ -325,7 +359,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [confirmRemove, selectedName]);
+  }, [confirmRemove, selectedName, viewerDocName]);
 
   // Auto-run diagnostics when entering the Diagnose tab the first time
   const runDiagnostics = useCallback(async () => {
@@ -345,6 +379,12 @@ export function App() {
       void runDiagnostics();
     }
   }, [activeTab, report, runDiagnostics]);
+
+  useEffect(() => {
+    if (activeTab === "ai") {
+      void refreshAiStatus();
+    }
+  }, [activeTab, refreshAiStatus]);
 
   // Import helper supporting multiple paths (picker or drag & drop)
   const importPaths = useCallback(
@@ -425,23 +465,45 @@ export function App() {
     [activeList, documents, selectedName]
   );
 
-  // Load extracted OCR text whenever selection changes
+  const loadDocumentText = useCallback(async (name: string) => {
+    setLoadingText(true);
+    setDocTextError("");
+    try {
+      const text = await api.getDocumentText(name);
+      setDocText(text);
+    } catch (e) {
+      setDocText("");
+      setDocTextError(String(e));
+    } finally {
+      setLoadingText(false);
+    }
+  }, []);
+
+  // Load extracted OCR text whenever selection changes (never silently swallow errors)
   useEffect(() => {
     setConfirmRemove(false);
     setNewTagInput("");
     if (!selectedDoc) {
       setDocText("");
+      setDocTextError("");
       return;
     }
     let cancelled = false;
     setLoadingText(true);
+    setDocTextError("");
     void api
       .getDocumentText(selectedDoc.name)
       .then((text) => {
-        if (!cancelled) setDocText(text);
+        if (!cancelled) {
+          setDocText(text);
+          setDocTextError("");
+        }
       })
-      .catch(() => {
-        if (!cancelled) setDocText("");
+      .catch((e) => {
+        if (!cancelled) {
+          setDocText("");
+          setDocTextError(String(e));
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingText(false);
@@ -450,6 +512,40 @@ export function App() {
       cancelled = true;
     };
   }, [selectedDoc?.name]);
+
+  // Load full document preview whenever ViewerModal opens or navigates
+  useEffect(() => {
+    if (!viewerDocName) {
+      setViewerPreview(null);
+      setViewerError("");
+      setViewerLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setViewerPreview(null);
+    setViewerLoading(true);
+    setViewerError("");
+    void api
+      .getDocumentPreview(viewerDocName)
+      .then((preview) => {
+        if (!cancelled) {
+          setViewerPreview(preview);
+          setViewerError("");
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setViewerPreview(null);
+          setViewerError(String(e));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setViewerLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [viewerDocName]);
 
   // All tags with counts across library (for sidebar tag navigation)
   const tagStats = useMemo(() => {
@@ -601,15 +697,107 @@ export function App() {
     }
   };
 
-  const handleCopyText = async () => {
-    if (!docText.trim()) return;
+  const copyToClipboard = useCallback(async (text: string): Promise<boolean> => {
     try {
-      await navigator.clipboard.writeText(docText);
-      pushToast("success", "Erkannter Volltext in die Zwischenablage kopiert.");
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
     } catch {
-      pushToast("error", "Text konnte nicht in die Zwischenablage kopiert werden.");
+      // Fallback below
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const handleCopyPlainText = useCallback(
+    async (text: string, successLabel = "Text in die Zwischenablage kopiert.") => {
+      if (!text.trim()) return;
+      const ok = await copyToClipboard(text);
+      if (ok) {
+        pushToast("success", successLabel);
+      } else {
+        pushToast("error", "Text konnte nicht in die Zwischenablage kopiert werden.");
+      }
+    },
+    [copyToClipboard, pushToast]
+  );
+
+  const handleCopyText = () => {
+    void handleCopyPlainText(
+      docText,
+      "Erkannter Volltext in die Zwischenablage kopiert."
+    );
+  };
+
+  const handleOpenViewer = (name: string) => {
+    setSelectedName(name);
+    setViewerDocName(name);
+  };
+
+  const handleOpenExternal = async (name: string) => {
+    if (isDemoMode()) {
+      pushToast(
+        "info",
+        `Im Demo-Modus wird „${name}“ nur simuliert – in der Desktop-App öffnet das Standardprogramm.`
+      );
+      return;
+    }
+    try {
+      await api.openDocumentExternal(name);
+    } catch (e) {
+      pushToast("error", `Datei konnte nicht geöffnet werden: ${String(e)}`);
     }
   };
+
+  const viewerDoc = useMemo(
+    () =>
+      viewerDocName
+        ? visibleDocuments.find((d) => d.name === viewerDocName) ??
+          documents.find((d) => d.name === viewerDocName) ??
+          null
+        : null,
+    [visibleDocuments, documents, viewerDocName]
+  );
+
+  const viewerIndex = useMemo(() => {
+    if (!viewerDocName) return -1;
+    return visibleDocuments.findIndex((d) => d.name === viewerDocName);
+  }, [visibleDocuments, viewerDocName]);
+
+  const handleViewerPrev = useCallback(() => {
+    if (visibleDocuments.length <= 1) return;
+    const curr = viewerIndex >= 0 ? viewerIndex : 0;
+    const nextIdx = (curr - 1 + visibleDocuments.length) % visibleDocuments.length;
+    const nextDoc = visibleDocuments[nextIdx];
+    if (nextDoc) {
+      setViewerDocName(nextDoc.name);
+      setSelectedName(nextDoc.name);
+    }
+  }, [visibleDocuments, viewerIndex]);
+
+  const handleViewerNext = useCallback(() => {
+    if (visibleDocuments.length <= 1) return;
+    const curr = viewerIndex >= 0 ? viewerIndex : 0;
+    const nextIdx = (curr + 1) % visibleDocuments.length;
+    const nextDoc = visibleDocuments[nextIdx];
+    if (nextDoc) {
+      setViewerDocName(nextDoc.name);
+      setSelectedName(nextDoc.name);
+    }
+  }, [visibleDocuments, viewerIndex]);
 
   const handleSaveTags = async (doc: DocumentInfo, nextTags: string[]) => {
     setBusyAction("tags");
@@ -655,6 +843,9 @@ export function App() {
     try {
       const removedName = selectedDoc.name;
       await api.removeDocumentFromIndex(removedName);
+      if (viewerDocName === removedName) {
+        setViewerDocName(null);
+      }
       setSelectedName(null);
       setConfirmRemove(false);
       await refreshAll();
@@ -707,7 +898,8 @@ export function App() {
       const message = await api.processAiQueue();
       setAiMessage(message);
       await refreshAll();
-      pushToast("success", message);
+      const hasFail = /fehlgeschlagen/i.test(message) && !/0 fehlgeschlagen/i.test(message);
+      pushToast(hasFail ? "error" : "success", message);
     } catch (e) {
       pushToast("error", String(e));
     } finally {
@@ -733,12 +925,37 @@ export function App() {
     }
   };
 
-  const handleSaveReport = async () => {
-    setBusyAction("save-report");
+  const handleCopyProtocol = async () => {
+    setBusyAction("copy-protocol");
     try {
-      const saved = await api.saveDiagnosticsReport();
+      const text = await api.getDiagnosticsProtocol();
+      const ok = await copyToClipboard(text);
+      if (ok) {
+        setProtocolCopied(true);
+        window.setTimeout(() => setProtocolCopied(false), 2200);
+        pushToast(
+          "success",
+          "Diagnoseprotokoll (ohne API-Schlüssel) in die Zwischenablage kopiert."
+        );
+      } else {
+        pushToast("error", "Protokoll konnte nicht in die Zwischenablage kopiert werden.");
+      }
+    } catch (e) {
+      pushToast("error", `Protokoll konnte nicht erstellt werden: ${String(e)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveReport = async (format: "txt" | "json") => {
+    setBusyAction(`save-report-${format}`);
+    try {
+      const saved = await api.saveDiagnosticsReport(format);
       if (saved) {
-        pushToast("success", `Diagnosebericht gespeichert: ${folderBasename(saved)}`);
+        pushToast(
+          "success",
+          `Diagnoseprotokoll gespeichert: ${folderBasename(saved)}`
+        );
       }
     } catch (e) {
       pushToast("error", String(e));
@@ -1347,14 +1564,18 @@ export function App() {
                       <ul class="doc-list">
                         {visibleDocuments.map((doc) => {
                           const selected = selectedDoc?.name === doc.name;
-                          const ocr = ocrStatusMeta(doc.ocr_status);
+                          const ocr = ocrStatusMeta(doc.ocr_status, doc.text_len);
                           const tags = parseTags(doc.tags);
                           const canExportPdf = doc.ocr_status === "erledigt";
+                          const showOcrSnippet =
+                            Boolean(doc.text_preview?.trim()) &&
+                            (doc.kind === "bild" || doc.kind === "text");
                           return (
                             <li
                               key={doc.name}
                               class={`doc-card ${selected ? "selected" : ""}`}
                               onClick={() => setSelectedName(doc.name)}
+                              onDblClick={() => handleOpenViewer(doc.name)}
                             >
                               <div class={`doc-icon-badge kind-${doc.kind}`}>
                                 <DocumentKindIcon kind={doc.kind} size={20} />
@@ -1383,6 +1604,20 @@ export function App() {
                                 </div>
 
                                 {doc.summary && <p class="doc-summary">{doc.summary}</p>}
+
+                                {showOcrSnippet && (
+                                  <div
+                                    class="doc-ocr-snippet"
+                                    title="Erkannter Text (Vorschau)"
+                                  >
+                                    <div class="doc-ocr-snippet-inner">
+                                      <span class="doc-ocr-snippet-label">
+                                        {doc.kind === "bild" ? "OCR" : "Text"}
+                                      </span>
+                                      <span>{doc.text_preview}</span>
+                                    </div>
+                                  </div>
+                                )}
 
                                 {tags.length > 0 && (
                                   <div class="tag-row">
@@ -1413,6 +1648,15 @@ export function App() {
                               >
                                 <button
                                   type="button"
+                                  class="btn btn-sm btn-soft"
+                                  onClick={() => handleOpenViewer(doc.name)}
+                                  title="Dokument im eingebauten Betrachter ansehen (oder Doppelklick)"
+                                >
+                                  <EyeIcon size={14} />
+                                  <span>Ansehen</span>
+                                </button>
+                                <button
+                                  type="button"
                                   class="btn btn-sm"
                                   onClick={() => void handleExportPdf(doc)}
                                   disabled={isBusy || !canExportPdf}
@@ -1439,210 +1683,277 @@ export function App() {
                 </section>
 
                 {/* Right Document Inspector Panel */}
-                {selectedDoc && (
-                  <aside class="inspector" aria-label="Dokumentdetails">
-                    <div class="inspector-head">
-                      <div class={`doc-icon-badge kind-${selectedDoc.kind}`}>
-                        <DocumentKindIcon kind={selectedDoc.kind} size={20} />
-                      </div>
-                      <div class="inspector-title-wrap">
-                        <h2 class="inspector-title">{selectedDoc.name}</h2>
-                        <div class="inspector-sub">
-                          {kindLabel(selectedDoc.kind)} · {formatBytes(selectedDoc.size)}
+                {selectedDoc && (() => {
+                  const effectiveTextLen =
+                    docText.trim().length > 0
+                      ? docText.trim().length
+                      : selectedDoc.text_len;
+                  const selectedOcrMeta = ocrStatusMeta(
+                    selectedDoc.ocr_status,
+                    effectiveTextLen
+                  );
+                  return (
+                    <aside class="inspector" aria-label="Dokumentdetails">
+                      <div class="inspector-head">
+                        <div class={`doc-icon-badge kind-${selectedDoc.kind}`}>
+                          <DocumentKindIcon kind={selectedDoc.kind} size={20} />
                         </div>
-                      </div>
-                      <button
-                        type="button"
-                        class="icon-btn"
-                        onClick={() => setSelectedName(null)}
-                        title="Detailansicht schließen (Esc)"
-                        aria-label="Detailansicht schließen"
-                      >
-                        <XIcon size={16} />
-                      </button>
-                    </div>
-
-                    <div class="inspector-body">
-                      {/* Primary Actions */}
-                      <div class="inspector-actions">
+                        <div class="inspector-title-wrap">
+                          <h2 class="inspector-title">{selectedDoc.name}</h2>
+                          <div class="inspector-sub">
+                            {kindLabel(selectedDoc.kind)} · {formatBytes(selectedDoc.size)}
+                          </div>
+                        </div>
                         <button
                           type="button"
-                          class="btn btn-primary"
-                          onClick={() => void handleExportPdf(selectedDoc)}
-                          disabled={isBusy || selectedDoc.ocr_status !== "erledigt"}
-                          title={
-                            selectedDoc.ocr_status === "erledigt"
-                              ? "Langzeit-Archiv im PDF/A-1b Format erstellen"
-                              : "Kein erkannter Text für den PDF/A-Export vorhanden"
-                          }
+                          class="icon-btn"
+                          onClick={() => setSelectedName(null)}
+                          title="Detailansicht schließen (Esc)"
+                          aria-label="Detailansicht schließen"
                         >
-                          {busyAction === `pdf:${selectedDoc.name}` ? (
-                            <span class="spinner" />
-                          ) : (
-                            <DownloadIcon size={15} />
-                          )}
-                          <span>PDF/A archivieren</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="btn"
-                          onClick={handleCopyText}
-                          disabled={!docText.trim()}
-                          title="Erkannten Volltext kopieren"
-                        >
-                          <CopyIcon size={15} />
-                          <span>Kopieren</span>
+                          <XIcon size={16} />
                         </button>
                       </div>
 
-                      {/* Metadata */}
-                      <div class="inspector-section">
-                        <div class="inspector-section-title">Details</div>
-                        <div class="meta-grid">
-                          <div class="meta-cell">
-                            <div class="meta-cell-label">Geändert am</div>
-                            <div class="meta-cell-value">
-                              {formatDateTime(selectedDoc.modified)}
-                            </div>
-                          </div>
-                          <div class="meta-cell">
-                            <div class="meta-cell-label">Texterkennung</div>
-                            <div class="meta-cell-value">
-                              <span
-                                class={`status-pill ${ocrStatusMeta(selectedDoc.ocr_status).tone}`}
-                              >
-                                {ocrStatusMeta(selectedDoc.ocr_status).label}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-                        {ocrStatusMeta(selectedDoc.ocr_status).detail && (
-                          <p class="muted-hint">
-                            {ocrStatusMeta(selectedDoc.ocr_status).detail}
-                          </p>
-                        )}
-                      </div>
-
-                      {/* AI Summary */}
-                      <div class="inspector-section">
-                        <div class="inspector-section-title">Zusammenfassung</div>
-                        {selectedDoc.summary ? (
-                          <div class="summary-box">{selectedDoc.summary}</div>
-                        ) : (
-                          <p class="muted-hint">
-                            Noch keine KI-Zusammenfassung vorhanden.{" "}
-                            {aiStatus.pending > 0
-                              ? "Wartet in der Mistral KI-Warteschlange."
-                              : "Optional unter „Mistral KI“ aktivierbar."}
-                          </p>
-                        )}
-                      </div>
-
-                      {/* Editable Tags */}
-                      <div class="inspector-section">
-                        <div class="inspector-section-title">Tags</div>
-                        {parseTags(selectedDoc.tags).length > 0 ? (
-                          <div class="editable-tags">
-                            {parseTags(selectedDoc.tags).map((tag) => (
-                              <span key={tag} class="tag-chip-removable">
-                                <span>{tag}</span>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleRemoveTag(tag)}
-                                  disabled={isBusy}
-                                  title={`Tag „${tag}“ entfernen`}
-                                  aria-label={`Tag ${tag} entfernen`}
-                                >
-                                  <XIcon size={12} />
-                                </button>
-                              </span>
-                            ))}
-                          </div>
-                        ) : (
-                          <p class="muted-hint">Noch keine Tags vergeben.</p>
-                        )}
-                        <form class="tag-add-form" onSubmit={handleAddTag}>
-                          <input
-                            type="text"
-                            class="text-input"
-                            value={newTagInput}
-                            onInput={(e) => setNewTagInput(e.currentTarget.value)}
-                            placeholder="Neues Tag hinzufügen…"
-                            aria-label="Neues Tag hinzufügen"
-                          />
+                      <div class="inspector-body">
+                        {/* Primary Actions */}
+                        <div class="inspector-actions-primary">
                           <button
-                            type="submit"
-                            class="btn btn-soft"
-                            disabled={isBusy || !newTagInput.trim()}
+                            id="btn-inspector-open-viewer"
+                            type="button"
+                            class="btn btn-primary"
+                            onClick={() => handleOpenViewer(selectedDoc.name)}
+                            title="Dokument und OCR-Text im eingebauten Betrachter öffnen"
                           >
-                            <PlusIcon size={15} />
-                            <span>Hinzufügen</span>
+                            <EyeIcon size={15} />
+                            <span>Betrachter öffnen</span>
                           </button>
-                        </form>
-                      </div>
-
-                      {/* Extracted OCR / Full Text */}
-                      <div class="inspector-section">
-                        <div class="inspector-section-title">
-                          <span>Erkannter Volltext</span>
-                          {docText.trim() && (
-                            <span>{docText.trim().length.toLocaleString("de-DE")} Zeichen</span>
-                          )}
                         </div>
-                        {loadingText ? (
-                          <p class="muted-hint">Text wird geladen…</p>
-                        ) : docText.trim() ? (
-                          <div class="ocr-preview-box">{docText}</div>
-                        ) : (
-                          <p class="muted-hint">
-                            Für dieses Dokument liegt kein extrahierter Volltext vor.
-                          </p>
-                        )}
-                      </div>
-
-                      {/* Safe index removal */}
-                      <div class="danger-zone">
-                        {!confirmRemove ? (
+                        <div class="inspector-actions-secondary">
                           <button
                             type="button"
-                            class="btn btn-danger-ghost btn-sm"
-                            onClick={() => setConfirmRemove(true)}
-                            disabled={isBusy}
+                            class="btn btn-sm"
+                            onClick={() => void handleExportPdf(selectedDoc)}
+                            disabled={isBusy || selectedDoc.ocr_status !== "erledigt"}
+                            title={
+                              selectedDoc.ocr_status === "erledigt"
+                                ? "Langzeit-Archiv im PDF/A-1b Format erstellen"
+                                : "Kein erkannter Text für den PDF/A-Export vorhanden"
+                            }
                           >
-                            <TrashIcon size={14} />
-                            <span>Aus Index entfernen</span>
+                            {busyAction === `pdf:${selectedDoc.name}` ? (
+                              <span class="spinner" />
+                            ) : (
+                              <DownloadIcon size={14} />
+                            )}
+                            <span>PDF/A</span>
                           </button>
-                        ) : (
-                          <div class="confirm-box">
-                            <div>
-                              <strong>Aus dem Suchindex entfernen?</strong>
-                              <br />
-                              Deine Originaldatei im Ablageordner wird{" "}
-                              <strong>nicht</strong> gelöscht.
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            onClick={() => void handleOpenExternal(selectedDoc.name)}
+                            title="Datei im Standardprogramm öffnen"
+                          >
+                            <ExternalLinkIcon size={14} />
+                            <span>Extern</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            onClick={handleCopyText}
+                            disabled={!docText.trim()}
+                            title="Erkannten Volltext kopieren"
+                          >
+                            <CopyIcon size={14} />
+                            <span>Text kopieren</span>
+                          </button>
+                        </div>
+
+                        {/* Metadata */}
+                        <div class="inspector-section">
+                          <div class="inspector-section-title">Details</div>
+                          <div class="meta-grid">
+                            <div class="meta-cell">
+                              <div class="meta-cell-label">Geändert am</div>
+                              <div class="meta-cell-value">
+                                {formatDateTime(selectedDoc.modified)}
+                              </div>
                             </div>
-                            <div class="confirm-box-actions">
-                              <button
-                                type="button"
-                                class="btn btn-danger btn-sm"
-                                onClick={handleRemoveFromIndex}
-                                disabled={isBusy}
-                              >
-                                Entfernen
-                              </button>
-                              <button
-                                type="button"
-                                class="btn btn-sm"
-                                onClick={() => setConfirmRemove(false)}
-                              >
-                                Abbrechen
-                              </button>
+                            <div class="meta-cell">
+                              <div class="meta-cell-label">Texterkennung</div>
+                              <div class="meta-cell-value">
+                                <span class={`status-pill ${selectedOcrMeta.tone}`}>
+                                  {selectedOcrMeta.label}
+                                </span>
+                              </div>
                             </div>
                           </div>
-                        )}
+                          {selectedOcrMeta.detail && (
+                            <p class="muted-hint">{selectedOcrMeta.detail}</p>
+                          )}
+                        </div>
+
+                        {/* AI Summary */}
+                        <div class="inspector-section">
+                          <div class="inspector-section-title">Zusammenfassung</div>
+                          {selectedDoc.summary ? (
+                            <div class="summary-box">{selectedDoc.summary}</div>
+                          ) : (
+                            <p class="muted-hint">
+                              Noch keine KI-Zusammenfassung vorhanden.{" "}
+                              {aiStatus.pending > 0
+                                ? "Wartet in der Mistral KI-Warteschlange."
+                                : "Optional unter „Mistral KI“ aktivierbar."}
+                            </p>
+                          )}
+                        </div>
+
+                        {/* Editable Tags */}
+                        <div class="inspector-section">
+                          <div class="inspector-section-title">Tags</div>
+                          {parseTags(selectedDoc.tags).length > 0 ? (
+                            <div class="editable-tags">
+                              {parseTags(selectedDoc.tags).map((tag) => (
+                                <span key={tag} class="tag-chip-removable">
+                                  <span>{tag}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRemoveTag(tag)}
+                                    disabled={isBusy}
+                                    title={`Tag „${tag}“ entfernen`}
+                                    aria-label={`Tag ${tag} entfernen`}
+                                  >
+                                    <XIcon size={12} />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <p class="muted-hint">Noch keine Tags vergeben.</p>
+                          )}
+                          <form class="tag-add-form" onSubmit={handleAddTag}>
+                            <input
+                              type="text"
+                              class="text-input"
+                              value={newTagInput}
+                              onInput={(e) => setNewTagInput(e.currentTarget.value)}
+                              placeholder="Neues Tag hinzufügen…"
+                              aria-label="Neues Tag hinzufügen"
+                            />
+                            <button
+                              type="submit"
+                              class="btn btn-soft"
+                              disabled={isBusy || !newTagInput.trim()}
+                            >
+                              <PlusIcon size={15} />
+                              <span>Hinzufügen</span>
+                            </button>
+                          </form>
+                        </div>
+
+                        {/* Extracted OCR / Full Text */}
+                        <div class="inspector-section">
+                          <div class="inspector-section-title">
+                            <span>Erkannter Volltext (OCR)</span>
+                            {docText.trim() && (
+                              <span>
+                                {docText.trim().length.toLocaleString("de-DE")} Zeichen
+                              </span>
+                            )}
+                          </div>
+                          {loadingText ? (
+                            <p class="muted-hint">Text wird geladen…</p>
+                          ) : docTextError ? (
+                            <div class="ocr-error-box">
+                              <AlertCircleIcon size={16} />
+                              <div style={{ flex: 1 }}>
+                                <strong>Volltext konnte nicht geladen werden:</strong>{" "}
+                                {docTextError}
+                                <div style={{ marginTop: "6px" }}>
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    onClick={() => void loadDocumentText(selectedDoc.name)}
+                                  >
+                                    <RefreshIcon size={13} />
+                                    <span>Erneut laden</span>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          ) : docText.trim() ? (
+                            <div class="ocr-preview-box">{docText}</div>
+                          ) : selectedDoc.ocr_status === "kein_text" ? (
+                            <div class="ocr-empty-box">
+                              <strong>Kein Text im Bild erkannt</strong>
+                              Tesseract hat das Bild analysiert, aber keinen lesbaren Text
+                              gefunden (z. B. reines Foto oder Grafik).
+                            </div>
+                          ) : selectedDoc.ocr_status.startsWith("fehler:") ? (
+                            <div class="ocr-error-box">
+                              <AlertCircleIcon size={16} />
+                              <div>
+                                <strong>OCR-Fehler:</strong> {selectedOcrMeta.detail}
+                              </div>
+                            </div>
+                          ) : selectedDoc.ocr_status === "uebersprungen" ? (
+                            <div class="ocr-empty-box">
+                              <strong>Kein automatisches OCR</strong>
+                              Für dieses Dateiformat wird aktuell keine automatische
+                              Texterkennung durchgeführt.
+                            </div>
+                          ) : (
+                            <div class="ocr-empty-box">
+                              <strong>Kein extrahierter Volltext</strong>
+                              Für dieses Dokument liegt derzeit kein erkannter Volltext vor.
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Safe index removal */}
+                        <div class="danger-zone">
+                          {!confirmRemove ? (
+                            <button
+                              type="button"
+                              class="btn btn-danger-ghost btn-sm"
+                              onClick={() => setConfirmRemove(true)}
+                              disabled={isBusy}
+                            >
+                              <TrashIcon size={14} />
+                              <span>Aus Index entfernen</span>
+                            </button>
+                          ) : (
+                            <div class="confirm-box">
+                              <div>
+                                <strong>Aus dem Suchindex entfernen?</strong>
+                                <br />
+                                Deine Originaldatei im Ablageordner wird{" "}
+                                <strong>nicht</strong> gelöscht.
+                              </div>
+                              <div class="confirm-box-actions">
+                                <button
+                                  type="button"
+                                  class="btn btn-danger btn-sm"
+                                  onClick={handleRemoveFromIndex}
+                                  disabled={isBusy}
+                                >
+                                  Entfernen
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn btn-sm"
+                                  onClick={() => setConfirmRemove(false)}
+                                >
+                                  Abbrechen
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  </aside>
-                )}
+                    </aside>
+                  );
+                })()}
               </div>
             )}
           </>
@@ -1657,7 +1968,8 @@ export function App() {
                   <h1>Mistral KI &amp; Warteschlange</h1>
                   <p>
                     Automatische Verschlagwortung und Zusammenfassungen über{" "}
-                    <code>mistral-large-4</code> – mit persistenter Offline-Warteschlange.
+                    <code>{report?.ai_model || "mistral-small-latest"}</code> – mit
+                    persistenter Offline-Warteschlange.
                   </p>
                 </div>
                 <div class="page-header-actions">
@@ -1729,6 +2041,87 @@ export function App() {
               </div>
 
               {aiMessage && <div class="info-banner">{aiMessage}</div>}
+
+              {/* Recent AI Queue Tasks & Error Details */}
+              <section class="panel-card">
+                <div class="panel-card-head">
+                  <h2>Letzte Warteschlangen-Aufgaben &amp; Fehler</h2>
+                  <div class="page-header-actions">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onClick={() => void refreshAiStatus()}
+                      disabled={isBusy}
+                    >
+                      <RefreshIcon size={13} />
+                      <span>Aktualisieren</span>
+                    </button>
+                    {aiStatus.failed > 0 && (
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-soft"
+                        onClick={() => setActiveTab("diagnostics")}
+                      >
+                        <ActivityIcon size={13} />
+                        <span>Diagnose &amp; Protokoll</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {aiTasksError ? (
+                  <div class="ocr-error-box">
+                    <AlertCircleIcon size={16} />
+                    <div>
+                      <strong>Warteschlange konnte nicht geladen werden:</strong>{" "}
+                      {aiTasksError}
+                    </div>
+                  </div>
+                ) : aiTasks.length === 0 ? (
+                  <p class="panel-desc">
+                    Noch keine KI-Aufgaben in der Warteschlange protokolliert. Sobald
+                    Dokumente mit erkanntem Text importiert werden, erscheinen sie hier.
+                  </p>
+                ) : (
+                  <div class="ai-task-list">
+                    {aiTasks.map((task) => {
+                      const statusMeta = aiTaskStatusMeta(task.status);
+                      const isFailed =
+                        task.status === "fehlgeschlagen" || Boolean(task.error);
+                      return (
+                        <div
+                          key={task.id}
+                          class={`ai-task-item ${isFailed ? "failed" : ""}`}
+                        >
+                          <div class="ai-task-head">
+                            <div class="ai-task-title">
+                              <span class="ai-task-doc" title={task.document_name}>
+                                {task.document_name}
+                              </span>
+                              <span class="status-pill muted">
+                                {aiTaskLabel(task.task)}
+                              </span>
+                            </div>
+                            <span class={`status-pill ${statusMeta.tone}`}>
+                              {statusMeta.label}
+                            </span>
+                          </div>
+                          <div class="ai-task-meta">
+                            <span>Aufgabe #{task.id}</span>
+                            <span class="meta-dot" />
+                            <span>Versuche: {task.retries}</span>
+                            <span class="meta-dot" />
+                            <span>{formatDateTime(task.updated_at)}</span>
+                          </div>
+                          {task.error && (
+                            <div class="ai-task-error">{task.error}</div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
 
               <section class="panel-card">
                 <div class="panel-card-head">
@@ -1819,15 +2212,34 @@ export function App() {
                 <div>
                   <h1>System &amp; Diagnose</h1>
                   <p>
-                    Selbsttest für Ablageordner, lokale Datenbank, Volltextindex, Tesseract
-                    OCR und KI-Anbindung.
+                    Selbsttest, KI-Fehlerdetails und Anwendungsprotokoll – mit einem Klick
+                    ohne API-Schlüssel als Support-Protokoll kopierbar.
                   </p>
                 </div>
                 <div class="page-header-actions">
                   <button
-                    id="btn-run-diag"
+                    id="btn-copy-protocol"
                     type="button"
                     class="btn btn-primary"
+                    onClick={handleCopyProtocol}
+                    disabled={isBusy}
+                    title="Vollständiges bereinigtes Diagnoseprotokoll für den Support in die Zwischenablage kopieren"
+                  >
+                    {busyAction === "copy-protocol" ? (
+                      <span class="spinner" />
+                    ) : protocolCopied ? (
+                      <CheckIcon size={15} />
+                    ) : (
+                      <CopyIcon size={15} />
+                    )}
+                    <span>
+                      {protocolCopied ? "Protokoll kopiert!" : "Protokoll kopieren"}
+                    </span>
+                  </button>
+                  <button
+                    id="btn-run-diag"
+                    type="button"
+                    class="btn btn-soft"
                     onClick={runDiagnostics}
                     disabled={isBusy}
                   >
@@ -1839,14 +2251,26 @@ export function App() {
                     <span>Prüfung starten</span>
                   </button>
                   <button
-                    id="btn-save-diag"
+                    id="btn-save-diag-txt"
                     type="button"
                     class="btn"
-                    onClick={handleSaveReport}
+                    onClick={() => void handleSaveReport("txt")}
                     disabled={isBusy || !report}
+                    title="Diagnoseprotokoll als lesbare Textdatei speichern"
                   >
                     <DownloadIcon size={15} />
-                    <span>JSON-Bericht speichern</span>
+                    <span>Speichern (.txt)</span>
+                  </button>
+                  <button
+                    id="btn-save-diag-json"
+                    type="button"
+                    class="btn"
+                    onClick={() => void handleSaveReport("json")}
+                    disabled={isBusy || !report}
+                    title="Diagnosebericht als strukturierte JSON-Datei speichern"
+                  >
+                    <DownloadIcon size={15} />
+                    <span>Speichern (.json)</span>
                   </button>
                 </div>
               </header>
@@ -1869,6 +2293,24 @@ export function App() {
                         <div class="health-banner-sub">
                           Zuletzt geprüft: {formatReportTimestamp(report.timestamp)}
                         </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* System Info Strip */}
+                  <div class="diag-sys-grid">
+                    <div class="diag-sys-cell">
+                      <div class="diag-sys-label">App-Version</div>
+                      <div class="diag-sys-value">v{report.app_version || appVersion}</div>
+                    </div>
+                    <div class="diag-sys-cell">
+                      <div class="diag-sys-label">Betriebssystem</div>
+                      <div class="diag-sys-value">{report.os || "Unbekannt"}</div>
+                    </div>
+                    <div class="diag-sys-cell">
+                      <div class="diag-sys-label">KI-Modell</div>
+                      <div class="diag-sys-value">
+                        {report.ai_model || "mistral-small-latest"}
                       </div>
                     </div>
                   </div>
@@ -1936,6 +2378,139 @@ export function App() {
                       );
                     })}
                   </div>
+
+                  {/* KI-Warteschlangen-Fehler */}
+                  {(() => {
+                    const failedTasks = (report.ai_queue_tasks ?? []).filter(
+                      (t) => t.status === "fehlgeschlagen" || Boolean(t.error)
+                    );
+                    return (
+                      <section class="panel-card" id="diag-ai-errors">
+                        <div class="panel-card-head">
+                          <h2>KI-Warteschlangen-Fehler</h2>
+                          <div class="page-header-actions">
+                            <span
+                              class={`status-pill ${
+                                failedTasks.length === 0 ? "ok" : "error"
+                              }`}
+                            >
+                              {failedTasks.length === 0
+                                ? "Keine Fehler"
+                                : `${failedTasks.length} fehlgeschlagen`}
+                            </span>
+                            {failedTasks.length > 0 && (
+                              <button
+                                type="button"
+                                class="btn btn-sm btn-soft"
+                                onClick={() => setActiveTab("ai")}
+                              >
+                                <SparklesIcon size={13} />
+                                <span>In Mistral KI verwalten</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {failedTasks.length === 0 ? (
+                          <p class="panel-desc">
+                            Aktuell sind keine fehlgeschlagenen KI-Warteschlangen-Aufgaben
+                            vorhanden.
+                          </p>
+                        ) : (
+                          <div class="ai-task-list">
+                            {failedTasks.map((task) => {
+                              const statusMeta = aiTaskStatusMeta(task.status);
+                              return (
+                                <div key={task.id} class="ai-task-item failed">
+                                  <div class="ai-task-head">
+                                    <div class="ai-task-title">
+                                      <span
+                                        class="ai-task-doc"
+                                        title={task.document_name}
+                                      >
+                                        {task.document_name}
+                                      </span>
+                                      <span class="status-pill muted">
+                                        {aiTaskLabel(task.task)}
+                                      </span>
+                                    </div>
+                                    <span class={`status-pill ${statusMeta.tone}`}>
+                                      {statusMeta.label}
+                                    </span>
+                                  </div>
+                                  <div class="ai-task-meta">
+                                    <span>Aufgabe #{task.id}</span>
+                                    <span class="meta-dot" />
+                                    <span>Versuche: {task.retries}</span>
+                                    <span class="meta-dot" />
+                                    <span>{formatDateTime(task.updated_at)}</span>
+                                  </div>
+                                  {task.error && (
+                                    <div class="ai-task-error">{task.error}</div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </section>
+                    );
+                  })()}
+
+                  {/* Collapsible Anwendungsprotokoll (Logs) */}
+                  <section class="panel-card" id="diag-logs-panel">
+                    <div class="panel-card-head">
+                      <button
+                        type="button"
+                        class="log-collapse-btn"
+                        onClick={() => setLogsExpanded((v) => !v)}
+                        aria-expanded={logsExpanded}
+                      >
+                        <TerminalIcon size={16} />
+                        <h2>Anwendungsprotokoll (Logs)</h2>
+                        <span class="status-pill muted">
+                          {(report.recent_logs ?? []).length} Einträge
+                        </span>
+                        <span
+                          class={`log-collapse-chevron ${logsExpanded ? "open" : ""}`}
+                        >
+                          <ChevronDownIcon size={16} />
+                        </span>
+                      </button>
+                      {(report.recent_logs ?? []).length > 0 && (
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={() =>
+                            void handleCopyPlainText(
+                              report.recent_logs.join("\n"),
+                              "Anwendungsprotokoll (Logs) in die Zwischenablage kopiert."
+                            )
+                          }
+                        >
+                          <CopyIcon size={13} />
+                          <span>Nur Logs kopieren</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {logsExpanded &&
+                      ((report.recent_logs ?? []).length === 0 ? (
+                        <p class="panel-desc">
+                          Noch keine Protokolleinträge in <code>lokdok.log</code> vorhanden.
+                        </p>
+                      ) : (
+                        <div class="log-viewer" role="log" aria-label="Anwendungsprotokoll">
+                          {report.recent_logs.map((line, i) => {
+                            const level = logLineLevel(line);
+                            return (
+                              <div key={`${i}-${line.slice(0, 24)}`} class={`log-line ${level}`}>
+                                {line}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ))}
+                  </section>
                 </>
               ) : (
                 <div class="panel-card">
@@ -2313,6 +2888,25 @@ export function App() {
           </div>
         )}
       </main>
+
+      {/* Built-in Document Viewer Modal */}
+      {viewerDoc && (
+        <ViewerModal
+          doc={viewerDoc}
+          index={viewerIndex >= 0 ? viewerIndex : 0}
+          total={visibleDocuments.length}
+          preview={viewerPreview}
+          loading={viewerLoading}
+          error={viewerError}
+          busyExport={busyAction === `pdf:${viewerDoc.name}`}
+          onClose={() => setViewerDocName(null)}
+          onPrev={handleViewerPrev}
+          onNext={handleViewerNext}
+          onOpenExternal={(name) => void handleOpenExternal(name)}
+          onExportPdf={(doc) => void handleExportPdf(doc)}
+          onCopyText={(text, label) => void handleCopyPlainText(text, label)}
+        />
+      )}
 
       {/* Global Drag & Drop Overlay */}
       {isDragging && (

@@ -4,8 +4,10 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AiStatus,
+  AiTaskInfo,
   DiagnoseReport,
   DocumentInfo,
+  DocumentPreview,
   OcrSetupProgress,
   OcrStatus,
   SyncResult,
@@ -33,6 +35,101 @@ export function isDemoMode(): boolean {
 }
 
 // --- strictly-gated browser preview state (never active inside Tauri) ---
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function makeTextPreview(text: string): string {
+  const compact = text.replace(/\s+/g, " ").trim();
+  if (compact.length <= 180) return compact;
+  return `${compact.slice(0, 179).trimEnd()}…`;
+}
+
+function createDemoScanSvg(
+  title: string,
+  subtitle: string,
+  lines: string[],
+  accent = "#1b604c"
+): string {
+  const esc = (s: string) =>
+    s
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  const body = lines
+    .map(
+      (line, idx) =>
+        `<text x="64" y="${230 + idx * 34}" font-family="Segoe UI, Arial, sans-serif" font-size="18" fill="#23302b">${esc(line)}</text>`
+    )
+    .join("");
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="840" height="1120" viewBox="0 0 840 1120">
+  <rect width="840" height="1120" fill="#fcfcfa"/>
+  <rect x="32" y="32" width="776" height="1056" rx="6" fill="#ffffff" stroke="#d9dfd7" stroke-width="2"/>
+  <rect x="32" y="32" width="776" height="128" rx="6" fill="${accent}"/>
+  <text x="64" y="92" font-family="Segoe UI, Arial, sans-serif" font-size="30" font-weight="700" fill="#ffffff">${esc(title)}</text>
+  <text x="64" y="130" font-family="Segoe UI, Arial, sans-serif" font-size="17" fill="#d9efe7">${esc(subtitle)}</text>
+  <line x1="64" y1="192" x2="776" y2="192" stroke="#dde3dc" stroke-width="1.5"/>
+  ${body}
+  <rect x="64" y="880" width="712" height="120" rx="8" fill="#f4f7f5" stroke="#cfe0d8" stroke-width="1.5"/>
+  <text x="88" y="926" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="600" fill="#1b604c">LokDok Vorschau-Scan (Demo-Modus)</text>
+  <text x="88" y="958" font-family="Segoe UI, Arial, sans-serif" font-size="14" fill="#4c5b55">Originaldatei lokal im Ablageordner gespeichert · OCR-Text rechts zum Vergleich</text>
+</svg>`;
+  return utf8ToBase64(svg);
+}
+
+function createDemoPhotoSvg(): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="640" viewBox="0 0 960 640">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#87bdd8"/>
+      <stop offset="100%" stop-color="#e3f1f7"/>
+    </linearGradient>
+    <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2c6f91"/>
+      <stop offset="100%" stop-color="#1b4d68"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="360" fill="url(#sky)"/>
+  <circle cx="760" cy="130" r="48" fill="#ffe699"/>
+  <rect y="360" width="960" height="170" fill="url(#sea)"/>
+  <path d="M0 500 Q 240 470 480 510 T 960 495 L 960 640 L 0 640 Z" fill="#e6d3a7"/>
+  <path d="M220 360 L 290 250 L 360 360 Z" fill="#ffffff" opacity="0.92"/>
+  <rect x="287" y="245" width="4" height="120" fill="#5e4b3c"/>
+</svg>`;
+  return utf8ToBase64(svg);
+}
+
+function createMinimalDemoPdfBase64(): string {
+  const stream =
+    "BT /F1 20 Tf 56 760 Td (Finanzamt Musterstadt - Steuerbescheid 2025) Tj 0 -34 Td /F1 12 Tf (Steuernummer: 112/458/90214 - Bescheid ueber Einkommensteuer) Tj 0 -22 Td (Festgesetzte Einkommensteuer: 4.182,00 EUR) Tj 0 -22 Td (Erstattung: 318,40 EUR auf hinterlegtes Konto) Tj 0 -36 Td (Hinweis: LokDok Demo-PDF zur Pruefung des eingebauten Betrachters.) Tj ET";
+  const objects = [
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+    "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    `5 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj\n`,
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(pdf.length);
+    pdf += obj;
+  }
+  const xrefOffset = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) {
+    pdf += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`;
+  return utf8ToBase64(pdf);
+}
+
 const demoTextMap = new Map<string, string>([
   [
     "Stromrechnung_Stadtwerke_2026.png",
@@ -46,21 +143,31 @@ const demoTextMap = new Map<string, string>([
     "Garantie_Werkzeugkoffer_Bosch.jpg",
     "Kassenbon Baumarkt Süd\nDatum: 14.11.2026\nArtikel: Bosch Professional Bohrhammer GBH 2-26\nPreis: 189,00 EUR inkl. MwSt.\nHerstellergarantie: 3 Jahre nach Online-Registrierung.",
   ],
-  [
-    "Steuerbescheid_2025.pdf",
-    "",
-  ],
+  ["Urlaubsfoto_Ostsee.jpg", ""],
+  ["Steuerbescheid_2025.pdf", ""],
   [
     "Notizen_Hausratversicherung.md",
     "# Hausratversicherung – Checkliste 2026\n\n- Versicherungssumme auf 65.000 EUR angepasst\n- Fahrradklausel bis 2.500 EUR eingeschlossen\n- Vertragsnummer: HR-88412-DE\n- Ansprechpartnerin: Frau Bergmann, Tel. 030 / 555-0192",
   ],
 ]);
 
+function withTextStats(
+  doc: Omit<DocumentInfo, "text_len" | "text_preview">
+): DocumentInfo {
+  const full = demoTextMap.get(doc.name) ?? "";
+  const trimmed = full.trim();
+  return {
+    ...doc,
+    text_len: trimmed.length,
+    text_preview: makeTextPreview(trimmed),
+  };
+}
+
 let demoAblageDir =
   demoModeParam() === "onboarding" ? "" : "C:\\Users\\Gideon\\Dokumente\\LokDok-Archiv";
 
 let demoDocs: DocumentInfo[] = [
-  {
+  withTextStats({
     name: "Stromrechnung_Stadtwerke_2026.png",
     size: 1_482_910,
     modified: 1798405200,
@@ -69,8 +176,8 @@ let demoDocs: DocumentInfo[] = [
     tags: "Rechnung, Energie, Steuer 2026",
     summary:
       "Jahresabrechnung der Stadtwerke Musterstadt über 2.840 kWh Stromverbrauch mit einem Guthaben von 42,60 EUR.",
-  },
-  {
+  }),
+  withTextStats({
     name: "Mietvertrag_Hauptstrasse_14.txt",
     size: 18_420,
     modified: 1798124400,
@@ -79,8 +186,8 @@ let demoDocs: DocumentInfo[] = [
     tags: "Vertrag, Wohnung, Wichtig",
     summary:
       "Wohnraummietvertrag für Hauptstraße 14 inkl. Kellerabteil und Stellplatz bei 920 EUR Kaltmiete.",
-  },
-  {
+  }),
+  withTextStats({
     name: "Garantie_Werkzeugkoffer_Bosch.jpg",
     size: 892_140,
     modified: 1794657600,
@@ -89,8 +196,17 @@ let demoDocs: DocumentInfo[] = [
     tags: "Garantie, Quittung, Werkzeug",
     summary:
       "Kaufbeleg über einen Bosch Professional Bohrhammer (189,00 EUR) mit 3 Jahren Herstellergarantie.",
-  },
-  {
+  }),
+  withTextStats({
+    name: "Urlaubsfoto_Ostsee.jpg",
+    size: 2_310_400,
+    modified: 1793100000,
+    kind: "bild",
+    ocr_status: "kein_text",
+    tags: "Privat, Foto",
+    summary: "",
+  }),
+  withTextStats({
     name: "Steuerbescheid_2025.pdf",
     size: 412_880,
     modified: 1796901000,
@@ -98,8 +214,8 @@ let demoDocs: DocumentInfo[] = [
     ocr_status: "uebersprungen",
     tags: "Finanzamt, Steuer",
     summary: "",
-  },
-  {
+  }),
+  withTextStats({
     name: "Notizen_Hausratversicherung.md",
     size: 3_210,
     modified: 1798310000,
@@ -108,20 +224,150 @@ let demoDocs: DocumentInfo[] = [
     tags: "Versicherung, Wohnung",
     summary:
       "Aktualisierte Checkliste zur Hausratversicherung (65.000 EUR Summe inkl. Fahrradklausel).",
+  }),
+];
+
+let demoAiTasks: AiTaskInfo[] = [
+  {
+    id: 14,
+    document_name: "Garantie_Werkzeugkoffer_Bosch.jpg",
+    task: "summary",
+    status: "fehlgeschlagen",
+    retries: 3,
+    error:
+      "Mistral HTTP 429 (Rate Limit): Zu viele Anfragen in kurzer Zeit – bitte einige Sekunden warten und erneut versuchen.",
+    updated_at: 1798490400,
+  },
+  {
+    id: 13,
+    document_name: "Garantie_Werkzeugkoffer_Bosch.jpg",
+    task: "tags",
+    status: "fehlgeschlagen",
+    retries: 3,
+    error:
+      "Mistral HTTP 401 (Nicht autorisiert): API-Schlüssel ungültig oder abgelaufen. Bitte in „Mistral KI“ prüfen.",
+    updated_at: 1798490340,
+  },
+  {
+    id: 12,
+    document_name: "Notizen_Hausratversicherung.md",
+    task: "tags",
+    status: "ausstehend",
+    retries: 0,
+    error: null,
+    updated_at: 1798490200,
+  },
+  {
+    id: 11,
+    document_name: "Stromrechnung_Stadtwerke_2026.png",
+    task: "summary",
+    status: "erledigt",
+    retries: 0,
+    error: null,
+    updated_at: 1798489800,
+  },
+  {
+    id: 10,
+    document_name: "Stromrechnung_Stadtwerke_2026.png",
+    task: "tags",
+    status: "erledigt",
+    retries: 0,
+    error: null,
+    updated_at: 1798489780,
   },
 ];
 
 let demoAi: AiStatus = {
   has_key: true,
-  pending: 2,
+  pending: 1,
   done: 8,
-  failed: 1,
+  failed: 2,
 };
+
+const demoLogs: string[] = [
+  "[1798489750] INFO: LokDok v0.4.0 gestartet (windows / x86_64)",
+  "[1798489762] INFO: OCR abgeschlossen für Stromrechnung_Stadtwerke_2026.png (194 Zeichen erkannt)",
+  "[1798489795] WARN: OCR lieferte keinen lesbaren Text für Urlaubsfoto_Ostsee.jpg -> Status kein_text",
+  "[1798490340] ERROR: KI-Aufgabe #13 (tags) für Garantie_Werkzeugkoffer_Bosch.jpg fehlgeschlagen: Mistral HTTP 401 (Nicht autorisiert)",
+  "[1798490400] ERROR: KI-Aufgabe #14 (zusammenfassung) für Garantie_Werkzeugkoffer_Bosch.jpg fehlgeschlagen: Mistral HTTP 429 (Rate Limit)",
+];
 
 let demoAutoCheckUpdates = true;
 let demoAutoInstallOcr = demoModeParam() === "ocr-manual" ? false : true;
 let demoOcrAvailable =
   demoModeParam() === "ocr" || demoModeParam() === "ocr-manual" ? false : true;
+
+function buildDemoDiagnoseReport(): DiagnoseReport {
+  return {
+    timestamp: String(Math.floor(Date.now() / 1000)),
+    app_version: "0.4.0",
+    os: "windows / x86_64",
+    ai_model: "mistral-small-latest",
+    checks: [
+      {
+        name: "Ablageordner schreibbar",
+        ok: Boolean(demoAblageDir),
+        detail: demoAblageDir || "Kein Ablageordner gewählt.",
+      },
+      {
+        name: "Datenbank",
+        ok: true,
+        detail: `${demoDocs.length} Dokumente, Datei: AppData\\de.gideon.lokdok\\lokdok.db`,
+      },
+      {
+        name: "Volltextindex konsistent",
+        ok: true,
+        detail: `${demoDocs.length} Dokumente, ${demoDocs.length} Indexeinträge`,
+      },
+      {
+        name: "Mistral API-Schlüssel",
+        ok: demoAi.has_key,
+        detail: demoAi.has_key ? "hinterlegt" : "nicht hinterlegt",
+      },
+      {
+        name: "KI-Queue",
+        ok: demoAi.failed === 0,
+        detail: `${demoAi.pending} ausstehend, ${demoAi.failed} fehlgeschlagen`,
+      },
+      {
+        name: "OCR (Tesseract)",
+        ok: demoOcrAvailable,
+        detail: demoOcrAvailable
+          ? "tesseract 5.5.6 (LokDok-integriert, deu+eng)"
+          : "Tesseract OCR noch nicht eingerichtet",
+      },
+    ],
+    ai_queue_tasks: demoAiTasks.map((t) => ({ ...t })),
+    recent_logs: [...demoLogs],
+  };
+}
+
+function formatDemoProtocolText(rep: DiagnoseReport): string {
+  const lines: string[] = [
+    "=== Gideon's LokDok – Diagnoseprotokoll ===",
+    `Zeitstempel: ${rep.timestamp}`,
+    `App-Version: v${rep.app_version}`,
+    `System:      ${rep.os}`,
+    `KI-Modell:   ${rep.ai_model}`,
+    "",
+    "--- Systemprüfungen ---",
+    ...rep.checks.map((c) => `[${c.ok ? "OK" : "FEHLER"}] ${c.name}: ${c.detail}`),
+    "",
+    "--- KI-Warteschlange (letzte Aufgaben) ---",
+    ...(rep.ai_queue_tasks.length
+      ? rep.ai_queue_tasks.map(
+          (t) =>
+            `#${t.id} [${t.status}] ${t.document_name} (${t.task}, Versuche: ${t.retries})${
+              t.error ? `\n    Fehler: ${t.error}` : ""
+            }`
+        )
+      : ["(keine Aufgaben)"]),
+    "",
+    "--- Anwendungsprotokoll (letzte Einträge, bereinigt) ---",
+    ...(rep.recent_logs.length ? rep.recent_logs : ["(keine Einträge)"]),
+  ];
+  return lines.join("\n");
+}
 
 export const api = {
   async getAblageDir(): Promise<string> {
@@ -172,7 +418,9 @@ export const api = {
   async importFile(source: string): Promise<DocumentInfo> {
     if (isDemoMode()) {
       const name = source.split(/[\\/]/).pop() || "Import.txt";
-      const created: DocumentInfo = {
+      const sampleText = "Neu importiertes Beispieldokument für die Vorschau.";
+      demoTextMap.set(name, sampleText);
+      const created: DocumentInfo = withTextStats({
         name,
         size: 4_820,
         modified: Math.floor(Date.now() / 1000),
@@ -180,9 +428,8 @@ export const api = {
         ocr_status: "erledigt",
         tags: "",
         summary: "",
-      };
+      });
       demoDocs = [created, ...demoDocs.filter((d) => d.name !== name)];
-      demoTextMap.set(name, "Neu importiertes Beispieldokument für die Vorschau.");
       demoAi = { ...demoAi, pending: demoAi.pending + 2 };
       return created;
     }
@@ -221,6 +468,106 @@ export const api = {
   async getDocumentText(name: string): Promise<string> {
     if (isDemoMode()) return demoTextMap.get(name) ?? "";
     return invoke<string>("get_document_text", { name });
+  },
+
+  async getDocumentPreview(name: string): Promise<DocumentPreview> {
+    if (isDemoMode()) {
+      const doc = demoDocs.find((d) => d.name === name);
+      if (!doc) throw new Error(`Dokument „${name}“ nicht gefunden.`);
+      const extracted = demoTextMap.get(name) ?? "";
+      const filePath = `${demoAblageDir}\\${name}`;
+      if (doc.kind === "text") {
+        return {
+          name: doc.name,
+          kind: "text",
+          mime_type: name.endsWith(".md") ? "text/markdown" : "text/plain",
+          size: doc.size,
+          text_content: extracted,
+          data_base64: null,
+          too_large: false,
+          extracted_text: extracted,
+          file_path: filePath,
+        };
+      }
+      if (doc.kind === "pdf") {
+        return {
+          name: doc.name,
+          kind: "pdf",
+          mime_type: "application/pdf",
+          size: doc.size,
+          text_content: null,
+          data_base64: createMinimalDemoPdfBase64(),
+          too_large: false,
+          extracted_text: extracted,
+          file_path: filePath,
+        };
+      }
+      if (doc.kind === "bild") {
+        const svgBase64 =
+          name === "Urlaubsfoto_Ostsee.jpg"
+            ? createDemoPhotoSvg()
+            : name === "Garantie_Werkzeugkoffer_Bosch.jpg"
+            ? createDemoScanSvg(
+                "Kassenbon Baumarkt Süd",
+                "Beleg-Nr. 2026-1114-0892 · 14.11.2026",
+                [
+                  "Artikel: Bosch Professional Bohrhammer GBH 2-26",
+                  "Menge: 1 Stk.",
+                  "Einzelpreis: 189,00 EUR (inkl. 19 % MwSt.)",
+                  "Zahlungsart: Girocard kontaktlos",
+                  "----------------------------------------------",
+                  "Herstellergarantie: 3 Jahre nach Online-Registrierung",
+                  "Seriennummer: BSH-88291-DE",
+                ],
+                "#235c8a"
+              )
+            : createDemoScanSvg(
+                "Stadtwerke Musterstadt GmbH",
+                "Jahresabrechnung Strom 2026 · Kundennummer 408219",
+                [
+                  "Abrechnungszeitraum: 01.01.2026 – 31.12.2026",
+                  "Zählernummer: 1EMH001284920",
+                  "Stromverbrauch gesamt: 2.840 kWh",
+                  "Gesamtbetrag (brutto): 984,20 EUR",
+                  "Geleistete Abschläge: 1.026,80 EUR",
+                  "----------------------------------------------",
+                  "Ihr Guthaben: 42,60 EUR",
+                  "Überweisung erfolgt bis zum 15.01.2027 auf Ihr Konto.",
+                ],
+                "#1b604c"
+              );
+        return {
+          name: doc.name,
+          kind: "bild",
+          mime_type: "image/svg+xml",
+          size: doc.size,
+          text_content: null,
+          data_base64: svgBase64,
+          too_large: false,
+          extracted_text: extracted,
+          file_path: filePath,
+        };
+      }
+      return {
+        name: doc.name,
+        kind: doc.kind,
+        mime_type: "application/octet-stream",
+        size: doc.size,
+        text_content: null,
+        data_base64: null,
+        too_large: false,
+        extracted_text: extracted,
+        file_path: filePath,
+      };
+    }
+    return invoke<DocumentPreview>("get_document_preview", { name });
+  },
+
+  async openDocumentExternal(name: string): Promise<void> {
+    if (isDemoMode()) {
+      return;
+    }
+    await invoke("open_document_external", { name });
   },
 
   async updateDocumentTags(name: string, tags: string): Promise<DocumentInfo> {
@@ -267,6 +614,11 @@ export const api = {
     return invoke<AiStatus>("get_ai_status");
   },
 
+  async getAiQueueTasks(): Promise<AiTaskInfo[]> {
+    if (isDemoMode()) return demoAiTasks.map((t) => ({ ...t }));
+    return invoke<AiTaskInfo[]>("get_ai_queue_tasks");
+  },
+
   async setMistralApiKey(key: string): Promise<void> {
     if (isDemoMode()) {
       demoAi = { ...demoAi, has_key: key.trim().length > 0 };
@@ -280,6 +632,9 @@ export const api = {
       if (!demoAi.has_key) return "Kein Mistral-API-Schlüssel hinterlegt.";
       const processed = demoAi.pending;
       demoAi = { ...demoAi, pending: 0, done: demoAi.done + processed };
+      demoAiTasks = demoAiTasks.map((t) =>
+        t.status === "ausstehend" ? { ...t, status: "erledigt", error: null } : t
+      );
       return `Queue abgearbeitet: ${processed} erledigt, 0 fehlgeschlagen.`;
     }
     return invoke<string>("process_ai_queue");
@@ -289,6 +644,11 @@ export const api = {
     if (isDemoMode()) {
       const count = demoAi.failed;
       demoAi = { ...demoAi, failed: 0, pending: demoAi.pending + count };
+      demoAiTasks = demoAiTasks.map((t) =>
+        t.status === "fehlgeschlagen"
+          ? { ...t, status: "ausstehend", retries: 0, error: null }
+          : t
+      );
       return count;
     }
     return invoke<number>("retry_failed_ai_tasks");
@@ -296,55 +656,37 @@ export const api = {
 
   async runDiagnostics(): Promise<DiagnoseReport> {
     if (isDemoMode()) {
-      return {
-        timestamp: String(Math.floor(Date.now() / 1000)),
-        checks: [
-          {
-            name: "Ablageordner schreibbar",
-            ok: Boolean(demoAblageDir),
-            detail: demoAblageDir || "Kein Ablageordner gewählt.",
-          },
-          {
-            name: "Datenbank",
-            ok: true,
-            detail: `${demoDocs.length} Dokumente, Datei: AppData\\de.gideon.lokdok\\lokdok.db`,
-          },
-          {
-            name: "Volltextindex konsistent",
-            ok: true,
-            detail: `${demoDocs.length} Dokumente, ${demoDocs.length} Indexeinträge`,
-          },
-          {
-            name: "Mistral API-Schlüssel",
-            ok: demoAi.has_key,
-            detail: demoAi.has_key ? "hinterlegt" : "nicht hinterlegt",
-          },
-          {
-            name: "KI-Queue",
-            ok: demoAi.failed === 0,
-            detail: `${demoAi.pending} ausstehend, ${demoAi.failed} fehlgeschlagen`,
-          },
-          {
-            name: "OCR (Tesseract)",
-            ok: demoOcrAvailable,
-            detail: demoOcrAvailable
-              ? "tesseract 5.5.6 (LokDok-integriert, deu+eng)"
-              : "Tesseract OCR noch nicht eingerichtet",
-          },
-        ],
-      };
+      return buildDemoDiagnoseReport();
     }
     return invoke<DiagnoseReport>("run_diagnostics");
   },
 
-  async saveDiagnosticsReport(): Promise<string | null> {
+  async getDiagnosticsProtocol(): Promise<string> {
     if (isDemoMode()) {
-      return "C:\\Users\\Gideon\\Desktop\\lokdok-diagnose.json";
+      return formatDemoProtocolText(buildDemoDiagnoseReport());
+    }
+    return invoke<string>("get_diagnostics_protocol");
+  },
+
+  async saveDiagnosticsReport(format: "txt" | "json" = "txt"): Promise<string | null> {
+    const isTxt = format === "txt";
+    if (isDemoMode()) {
+      return isTxt
+        ? "C:\\Users\\Gideon\\Desktop\\lokdok-diagnose-protokoll.txt"
+        : "C:\\Users\\Gideon\\Desktop\\lokdok-diagnose.json";
     }
     const target = await save({
-      defaultPath: "lokdok-diagnose.json",
-      title: "Diagnosebericht speichern",
-      filters: [{ name: "JSON-Bericht", extensions: ["json"] }],
+      defaultPath: isTxt ? "lokdok-diagnose-protokoll.txt" : "lokdok-diagnose.json",
+      title: isTxt ? "Diagnoseprotokoll speichern (.txt)" : "Diagnosebericht speichern (.json)",
+      filters: isTxt
+        ? [
+            { name: "Textprotokoll", extensions: ["txt"] },
+            { name: "JSON-Bericht", extensions: ["json"] },
+          ]
+        : [
+            { name: "JSON-Bericht", extensions: ["json"] },
+            { name: "Textprotokoll", extensions: ["txt"] },
+          ],
     });
     if (typeof target !== "string") return null;
     await invoke("save_diagnostics_report", { target });
@@ -352,11 +694,11 @@ export const api = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (isDemoMode()) return "0.4.0";
+    if (isDemoMode()) return "0.5.0";
     try {
       return await invoke<string>("get_app_version");
     } catch {
-      return "0.4.0";
+      return "0.5.0";
     }
   },
 
