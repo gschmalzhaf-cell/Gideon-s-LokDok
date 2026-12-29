@@ -6,6 +6,20 @@ export type DocumentInfo = {
   ocr_status: string;
   tags: string;
   summary: string;
+  text_len: number;
+  text_preview: string;
+};
+
+export type DocumentPreview = {
+  name: string;
+  kind: string;
+  mime_type: string;
+  size: number;
+  text_content: string | null;
+  data_base64: string | null;
+  too_large: boolean;
+  extracted_text: string;
+  file_path: string;
 };
 
 export type AiStatus = {
@@ -13,6 +27,16 @@ export type AiStatus = {
   pending: number;
   done: number;
   failed: number;
+};
+
+export type AiTaskInfo = {
+  id: number;
+  document_name: string;
+  task: string;
+  status: string;
+  retries: number;
+  error: string | null;
+  updated_at: number;
 };
 
 export type CheckEntry = {
@@ -23,7 +47,12 @@ export type CheckEntry = {
 
 export type DiagnoseReport = {
   timestamp: string;
+  app_version: string;
+  os: string;
+  ai_model: string;
   checks: CheckEntry[];
+  ai_queue_tasks: AiTaskInfo[];
+  recent_logs: string[];
 };
 
 export type SyncResult = {

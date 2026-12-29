@@ -311,12 +311,27 @@ pub fn extract_text_with_runtime(
     }
 }
 
+pub fn classify_ocr_output(stdout: &[u8]) -> (String, String) {
+    let cleaned = String::from_utf8_lossy(stdout)
+        .replace('\u{000c}', "")
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        (String::new(), "kein_text".to_string())
+    } else {
+        (cleaned, "erledigt".to_string())
+    }
+}
+
 fn ocr_image(path: &Path, runtime: &OcrRuntime) -> (String, String) {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
     let Some(binary) = &runtime.binary else {
-        return (
-            String::new(),
-            "fehler: Tesseract OCR nicht installiert (kann in den Einstellungen automatisch eingerichtet werden)".to_string(),
-        );
+        let msg = "fehler: Tesseract OCR nicht installiert (kann in den Einstellungen automatisch eingerichtet werden)".to_string();
+        crate::logging::append_global("WARN", &format!("OCR übersprungen für {file_name}: {msg}"));
+        return (String::new(), msg);
     };
     let mut cmd = Command::new(binary);
     if let Some(tessdata) = &runtime.tessdata_dir {
@@ -326,18 +341,42 @@ fn ocr_image(path: &Path, runtime: &OcrRuntime) -> (String, String) {
     configure_command(&mut cmd);
 
     match cmd.output() {
-        Ok(out) if out.status.success() => (
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            "erledigt".to_string(),
-        ),
-        Ok(out) => (
-            String::new(),
-            format!("fehler: {}", String::from_utf8_lossy(&out.stderr).trim()),
-        ),
-        Err(e) => (
-            String::new(),
-            format!("fehler: tesseract nicht verfügbar ({e})"),
-        ),
+        Ok(out) if out.status.success() => {
+            let (text, status) = classify_ocr_output(&out.stdout);
+            if status == "kein_text" {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("OCR ohne Text: {file_name} (Tesseract exit 0, aber kein lesbarer Text erkannt)")
+                } else {
+                    format!("OCR ohne Text: {file_name} (stderr: {stderr})")
+                };
+                crate::logging::append_global("WARN", &detail);
+            }
+            (text, status)
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let err_msg = if stderr.is_empty() {
+                format!("Tesseract beendet mit Status {}", out.status)
+            } else {
+                stderr
+            };
+            crate::logging::append_global(
+                "ERROR",
+                &format!("OCR fehlgeschlagen für {file_name}: {err_msg}"),
+            );
+            (String::new(), format!("fehler: {err_msg}"))
+        }
+        Err(e) => {
+            crate::logging::append_global(
+                "ERROR",
+                &format!("OCR-Prozessfehler für {file_name}: {e}"),
+            );
+            (
+                String::new(),
+                format!("fehler: tesseract nicht verfügbar ({e})"),
+            )
+        }
     }
 }
 
@@ -721,5 +760,16 @@ mod tests {
             "https://github.com/tesseract-ocr/tesseract/releases/download/5.5.6/tesseract-ocr-w64-setup-5.5.6.20261219.exe"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn classifies_empty_and_non_empty_ocr_output() {
+        let (empty_text, empty_status) = classify_ocr_output(b"   \r\n\x0c\t  ");
+        assert!(empty_text.is_empty());
+        assert_eq!(empty_status, "kein_text");
+
+        let (text, status) = classify_ocr_output("  Rechnung Nr. 42\nSumme: 99 €\x0c\n".as_bytes());
+        assert_eq!(text, "Rechnung Nr. 42\nSumme: 99 €");
+        assert_eq!(status, "erledigt");
     }
 }

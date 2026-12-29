@@ -6,8 +6,10 @@ mod ocr;
 mod pdf;
 mod storage;
 mod updater;
+mod viewer;
 
 use std::fs;
+use std::path::Path;
 
 #[tauri::command]
 fn set_ablage_dir(app: tauri::AppHandle, dir: String) -> Result<(), String> {
@@ -55,6 +57,12 @@ fn get_ai_status(app: tauri::AppHandle) -> Result<db::AiStatus, String> {
 }
 
 #[tauri::command]
+fn get_ai_queue_tasks(app: tauri::AppHandle) -> Result<Vec<db::AiTaskInfo>, String> {
+    let conn = db::open(&db::db_path(&app)?)?;
+    db::recent_ai_tasks(&conn, 30)
+}
+
+#[tauri::command]
 fn process_ai_queue(app: tauri::AppHandle) -> Result<String, String> {
     logging::append(&app, "INFO", "KI-Queue Verarbeitung gestartet");
     let key = storage::get_mistral_api_key(&app)?.filter(|k| !k.is_empty());
@@ -76,6 +84,15 @@ fn process_ai_queue(app: tauri::AppHandle) -> Result<String, String> {
                 done += 1;
             }
             Err(e) => {
+                let doc_name = Path::new(&task.document_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| task.document_path.clone());
+                logging::append(
+                    &app,
+                    "ERROR",
+                    &format!("KI-Aufgabe '{}' für {} fehlgeschlagen: {e}", task.task, doc_name),
+                );
                 db::finish_failure(&conn, task.id, &e)?;
                 failed += 1;
             }
@@ -98,11 +115,16 @@ fn save_diagnostics_report(app: tauri::AppHandle, target: String) -> Result<(), 
 }
 
 #[tauri::command]
+fn get_diagnostics_protocol(app: tauri::AppHandle) -> Result<String, String> {
+    diagnose::get_protocol_text(&app)
+}
+
+#[tauri::command]
 fn export_document_pdfa(app: tauri::AppHandle, name: String, target: String) -> Result<(), String> {
     let path = storage::document_path(&app, &name)?;
     let path_str = path.to_string_lossy().to_string();
     let conn = db::open(&db::db_path(&app)?)?;
-    let text = db::text_of(&conn, &path_str)?;
+    let text = db::text_by_path_or_name(&conn, &path_str, &name)?;
     if text.trim().is_empty() {
         return Err(
             "Kein Text für den PDF/A-Export vorhanden (OCR bzw. Textextraktion fehlt).".to_string(),
@@ -119,7 +141,36 @@ fn get_document_text(app: tauri::AppHandle, name: String) -> Result<String, Stri
     let path = storage::document_path(&app, &name)?;
     let path_str = path.to_string_lossy().to_string();
     let conn = db::open(&db::db_path(&app)?)?;
-    db::text_of(&conn, &path_str)
+    db::text_by_path_or_name(&conn, &path_str, &name)
+}
+
+#[tauri::command]
+async fn get_document_preview(
+    app: tauri::AppHandle,
+    name: String,
+) -> Result<viewer::DocumentPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ablage_dir = storage::ablage_dir(&app)?;
+        let path = viewer::resolve_document_path(&ablage_dir, &name)?;
+        let path_str = path.to_string_lossy().to_string();
+        let conn = db::open(&db::db_path(&app)?)?;
+        let extracted_text = db::text_by_path_or_name(&conn, &path_str, &name).unwrap_or_default();
+        viewer::load_preview(&ablage_dir, &name, extracted_text)
+    })
+    .await
+    .map_err(|e| format!("Dokumentvorschau abgebrochen: {e}"))?
+}
+
+#[tauri::command]
+fn open_document_external(app: tauri::AppHandle, name: String) -> Result<(), String> {
+    let ablage_dir = storage::ablage_dir(&app)?;
+    let opened = viewer::open_document_external_in_dir(&ablage_dir, &name)?;
+    logging::append(
+        &app,
+        "INFO",
+        &format!("Extern geöffnet: {}", opened.display()),
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -262,6 +313,7 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             if let Ok(dir) = app.path().app_data_dir() {
+                logging::init_dir(dir.clone());
                 ocr::init_managed_root(dir);
             }
             Ok(())
@@ -275,11 +327,15 @@ pub fn run() {
             list_documents,
             search_documents,
             get_ai_status,
+            get_ai_queue_tasks,
             process_ai_queue,
             run_diagnostics,
             save_diagnostics_report,
+            get_diagnostics_protocol,
             export_document_pdfa,
             get_document_text,
+            get_document_preview,
+            open_document_external,
             update_document_tags,
             remove_document_from_index,
             retry_failed_ai_tasks,

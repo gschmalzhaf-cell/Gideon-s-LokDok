@@ -4,7 +4,10 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::db;
+use crate::{ai, db, logging};
+
+const RECENT_AI_TASK_LIMIT: usize = 30;
+const RECENT_LOG_LINES: usize = 80;
 
 #[derive(Debug, Serialize)]
 pub struct CheckEntry {
@@ -16,7 +19,12 @@ pub struct CheckEntry {
 #[derive(Debug, Serialize)]
 pub struct DiagnoseReport {
     pub timestamp: String,
+    pub app_version: String,
+    pub os: String,
+    pub ai_model: String,
     pub checks: Vec<CheckEntry>,
+    pub ai_queue_tasks: Vec<db::AiTaskInfo>,
+    pub recent_logs: Vec<String>,
 }
 
 fn timestamp() -> String {
@@ -26,8 +34,12 @@ fn timestamp() -> String {
         .unwrap_or_default()
 }
 
+fn os_label() -> String {
+    format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)
+}
+
 pub fn check_writable_dir(dir: &Path) -> CheckEntry {
-    let test_file = dir.join(".loklok-schreibtest.tmp");
+    let test_file = dir.join(".lokdok-schreibtest.tmp");
     let result = fs::write(&test_file, b"test").and_then(|_| fs::remove_file(&test_file));
     match result {
         Ok(()) => CheckEntry {
@@ -135,27 +147,51 @@ pub fn run_checks(
     }
     let (db_check, conn) = check_database(db_file);
     checks.push(db_check);
-    if let Some(conn) = conn {
+    let ai_queue_tasks = if let Some(conn) = conn {
         checks.push(check_index_consistency(&conn));
-    }
+        db::recent_ai_tasks(&conn, RECENT_AI_TASK_LIMIT).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     checks.push(CheckEntry {
         name: "Mistral API-Schlüssel".to_string(),
         ok: has_key,
         detail: if has_key {
-            "hinterlegt".to_string()
+            format!("hinterlegt (Modell: {})", ai::MODEL)
         } else {
-            "nicht hinterlegt".to_string()
+            format!("nicht hinterlegt (Modell: {})", ai::MODEL)
         },
     });
+    let latest_ai_error = ai_queue_tasks
+        .iter()
+        .filter(|t| t.status != "erledigt")
+        .find_map(|t| t.error.as_deref())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let queue_detail = if let Some(err) = latest_ai_error {
+        format!("{pending} ausstehend, {failed} fehlgeschlagen – Letzter Fehler: {err}")
+    } else {
+        format!("{pending} ausstehend, {failed} fehlgeschlagen")
+    };
     checks.push(CheckEntry {
         name: "KI-Queue".to_string(),
-        ok: failed == 0,
-        detail: format!("{pending} ausstehend, {failed} fehlgeschlagen"),
+        ok: failed == 0 && latest_ai_error.is_none(),
+        detail: queue_detail,
     });
     checks.push(check_tesseract_status(app));
+
+    let recent_logs = app
+        .map(|handle| logging::read_recent(handle, RECENT_LOG_LINES))
+        .unwrap_or_default();
+
     DiagnoseReport {
         timestamp: timestamp(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        os: os_label(),
+        ai_model: ai::MODEL.to_string(),
         checks,
+        ai_queue_tasks,
+        recent_logs,
     }
 }
 
@@ -175,10 +211,63 @@ pub fn run(app: &tauri::AppHandle) -> Result<DiagnoseReport, String> {
     ))
 }
 
+pub fn format_protocol_text(report: &DiagnoseReport) -> String {
+    let mut lines = Vec::new();
+    lines.push("=== Gideon's LokDok – Diagnoseprotokoll ===".to_string());
+    lines.push(format!("Zeitstempel (Unix UTC): {}", report.timestamp));
+    lines.push(format!("App-Version: {}", report.app_version));
+    lines.push(format!("Betriebssystem: {}", report.os));
+    lines.push(format!("KI-Modell: {}", report.ai_model));
+    lines.push(String::new());
+
+    lines.push("--- Systemprüfungen ---".to_string());
+    for check in &report.checks {
+        let marker = if check.ok { "OK" } else { "FEHLER" };
+        lines.push(format!("[{marker}] {}: {}", check.name, check.detail));
+    }
+    lines.push(String::new());
+
+    lines.push("--- KI-Warteschlange (letzte Aufgaben) ---".to_string());
+    if report.ai_queue_tasks.is_empty() {
+        lines.push("(Keine KI-Aufgaben vorhanden)".to_string());
+    } else {
+        for task in &report.ai_queue_tasks {
+            lines.push(format!(
+                "- #{} | {} | {} | {} (Versuche: {})",
+                task.id, task.document_name, task.task, task.status, task.retries
+            ));
+            if let Some(err) = task.error.as_deref().filter(|s| !s.trim().is_empty()) {
+                lines.push(format!("  Fehler: {err}"));
+            }
+        }
+    }
+    lines.push(String::new());
+
+    lines.push("--- Anwendungsprotokoll (letzte Einträge) ---".to_string());
+    if report.recent_logs.is_empty() {
+        lines.push("(Keine Protokolleinträge vorhanden)".to_string());
+    } else {
+        for entry in &report.recent_logs {
+            lines.push(entry.clone());
+        }
+    }
+
+    logging::redact_secrets(&lines.join("\n"))
+}
+
+pub fn get_protocol_text(app: &tauri::AppHandle) -> Result<String, String> {
+    let report = run(app)?;
+    Ok(format_protocol_text(&report))
+}
+
 pub fn save_report(app: &tauri::AppHandle, target: &str) -> Result<(), String> {
     let report = run(app)?;
-    let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-    fs::write(target, json).map_err(|e| e.to_string())
+    let content = if target.to_ascii_lowercase().ends_with(".txt") {
+        format_protocol_text(&report)
+    } else {
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    };
+    fs::write(target, content).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -207,5 +296,58 @@ mod tests {
     fn missing_dir_fails() {
         let check = check_writable_dir(Path::new("/pfad/gibt/es/nicht"));
         assert!(!check.ok);
+    }
+
+    #[test]
+    fn enriched_report_and_protocol_text_include_errors_and_redact_secrets() {
+        let dir =
+            std::env::temp_dir().join(format!("lokdok-diag-proto-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("test.db");
+        let conn = db::open(&db_file).unwrap();
+        let doc = dir.join("rechnung.txt");
+        fs::write(&doc, "Rechnung 123 Euro").unwrap();
+        db::index_file(&conn, &doc).unwrap();
+        let path_str = doc.to_string_lossy().to_string();
+        db::enqueue_ai_tasks(&conn, &path_str, "Rechnung 123 Euro").unwrap();
+        let pending = db::pending_tasks(&conn).unwrap();
+        db::finish_failure(
+            &conn,
+            pending[0].id,
+            "Mistral API Fehler 401 Unauthorized (API-Schlüssel ungültig)",
+        )
+        .unwrap();
+
+        let mut report = run_checks(
+            None,
+            &dir.to_string_lossy(),
+            &db_file,
+            true,
+            2,
+            0,
+        );
+        report.recent_logs.push(
+            "[1700000000] [ERROR] Header Bearer supersecret_key_xyz".to_string(),
+        );
+
+        assert_eq!(report.app_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(report.ai_model, ai::MODEL);
+        assert!(!report.os.is_empty());
+        assert_eq!(report.ai_queue_tasks.len(), 2);
+
+        let queue_check = report.checks.iter().find(|c| c.name == "KI-Queue").unwrap();
+        assert!(!queue_check.ok);
+        assert!(queue_check.detail.contains("401"));
+
+        let text = format_protocol_text(&report);
+        assert!(text.contains("Gideon's LokDok – Diagnoseprotokoll"));
+        assert!(text.contains("KI-Modell: mistral-small-latest"));
+        assert!(text.contains("rechnung.txt"));
+        assert!(text.contains("401 Unauthorized"));
+        assert!(!text.contains("supersecret_key_xyz"));
+        assert!(text.contains("[REDACTED]"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

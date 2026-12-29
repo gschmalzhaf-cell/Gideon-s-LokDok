@@ -90,19 +90,31 @@ export function kindLabel(kind: string): string {
 
 export type OcrMeta = {
   label: string;
-  tone: "ok" | "muted" | "error";
+  tone: "ok" | "warn" | "muted" | "error";
   detail?: string;
 };
 
-export function ocrStatusMeta(status: string): OcrMeta {
+export function ocrStatusMeta(status: string, textLen?: number): OcrMeta {
   if (status === "erledigt") {
-    return { label: "Text erkannt", tone: "ok" };
+    const label =
+      typeof textLen === "number" && textLen > 0
+        ? `Text erkannt · ${textLen.toLocaleString("de-DE")} Zeichen`
+        : "Text erkannt";
+    return { label, tone: "ok" };
+  }
+  if (status === "kein_text") {
+    return {
+      label: "Kein Text im Bild",
+      tone: "warn",
+      detail:
+        "Tesseract OCR hat das Bild geprüft, aber keinen lesbaren Text erkannt (z. B. reines Foto oder Grafik).",
+    };
   }
   if (status === "uebersprungen") {
     return {
       label: "Kein OCR",
       tone: "muted",
-      detail: "Für dieses Dateiformat wird aktuell noch kein automatisches OCR durchgeführt.",
+      detail: "Für dieses Dateiformat wird aktuell kein automatisches OCR durchgeführt.",
     };
   }
   if (status.startsWith("fehler:")) {
@@ -113,6 +125,50 @@ export function ocrStatusMeta(status: string): OcrMeta {
     };
   }
   return { label: status || "Unbekannt", tone: "muted" };
+}
+
+export function aiTaskLabel(task: string): string {
+  switch (task) {
+    case "tags":
+      return "Tags";
+    case "summary":
+    case "zusammenfassung":
+      return "Zusammenfassung";
+    default:
+      return task;
+  }
+}
+
+export function aiTaskStatusMeta(status: string): {
+  label: string;
+  tone: "ok" | "warn" | "error" | "muted";
+} {
+  switch (status) {
+    case "erledigt":
+    case "done":
+      return { label: "Erledigt", tone: "ok" };
+    case "ausstehend":
+    case "offen":
+    case "pending":
+      return { label: "Ausstehend", tone: "warn" };
+    case "laeuft":
+      return { label: "Läuft…", tone: "warn" };
+    case "fehlgeschlagen":
+    case "failed":
+      return { label: "Fehlgeschlagen", tone: "error" };
+    default:
+      return { label: status || "Unbekannt", tone: "muted" };
+  }
+}
+
+export function logLineLevel(line: string): "error" | "warn" | "info" {
+  if (/\b(ERROR|FEHLER)\b|fehlgeschlagen|HTTP [45]\d\d/i.test(line)) {
+    return "error";
+  }
+  if (/\b(WARN|WARNUNG|HINWEIS)\b|kein_text/i.test(line)) {
+    return "warn";
+  }
+  return "info";
 }
 
 export type DiagnosticHint = {
@@ -139,7 +195,7 @@ export function diagnosticHint(check: CheckEntry): DiagnosticHint | null {
   }
   if (check.name.includes("KI-Queue")) {
     return {
-      text: "Einige KI-Aufgaben sind nach 3 Versuchen fehlgeschlagen. Du kannst sie in der KI-Ansicht erneut einreihen.",
+      text: "Einige KI-Aufgaben sind fehlgeschlagen. Unten im Abschnitt „KI-Warteschlangen-Fehler“ siehst du den genauen Fehlertext – danach kannst du sie erneut einreihen.",
       action: "open-ai",
       actionLabel: "Zur KI-Warteschlange",
     };

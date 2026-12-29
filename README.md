@@ -21,11 +21,12 @@ selbstbestimmter Ablage und ohne Cloud-Zwang.
 
 ## Status
 
-Version `0.4.0`: Automatische Einrichtung von **Tesseract OCR** (inkl. Sprachpakete `deu+eng`,
-lokal in LokDok verwaltet ohne System-PATH oder Admin-Rechte – automatischer Download beim
-Programmstart wenn fehlend sowie 1-Klick-Steuerung in den Einstellungen & der Diagnose),
-integrierte **Update-Funktion** über GitHub Releases und überarbeitete Desktop-Oberfläche.
-KI-Modell: `mistral-large-4`.
+Version `0.5.0`: Eingebauter **Dokumenten-Betrachter** für Bilder (inkl. Zoom & paralleler
+OCR-Textansicht), PDFs und Text-/Markdown-Dateien, erweiterter **Diagnose-Modus** mit
+1-Klick-**Protokoll kopieren / speichern** (inkl. KI-Queue-Fehlern und bereinigten App-Logs),
+sichtbare OCR-Textvorschauen direkt auf den Dokumentkarten, reparierte **Mistral-KI-Anbindung**
+(`mistral-small-latest`, unterstützt String- und Reasoning-Antworten), automatische
+**Tesseract-OCR-Einrichtung** (`deu+eng`) sowie integrierte **Update-Funktion** über GitHub Releases.
 Der Windows-Installer-Build (NSIS) läuft über den Workflow `windows-installer`
 (manuell oder automatisch bei Tags `v*` mit direktem Upload zum GitHub Release).
 

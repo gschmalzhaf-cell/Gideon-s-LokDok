@@ -7,8 +7,11 @@ use tauri::Manager;
 
 use crate::ocr;
 
-const INFO_COLS: &str = "name, size, modified, kind, ocr_status, tags, summary";
+const INFO_COLS: &str = "name, size, modified, kind, ocr_status, tags, summary, \
+    LENGTH(TRIM(text, ' ' || char(9) || char(10) || char(13) || char(12))), \
+    SUBSTR(TRIM(text, ' ' || char(9) || char(10) || char(13) || char(12)), 1, 200)";
 pub const MAX_RETRIES: i64 = 3;
+const PREVIEW_MAX_CHARS: usize = 180;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DocumentInfo {
@@ -19,6 +22,8 @@ pub struct DocumentInfo {
     pub ocr_status: String,
     pub tags: String,
     pub summary: String,
+    pub text_len: usize,
+    pub text_preview: String,
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +32,17 @@ pub struct AiTask {
     pub document_path: String,
     pub task: String,
     pub payload: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AiTaskInfo {
+    pub id: i64,
+    pub document_name: String,
+    pub task: String,
+    pub status: String,
+    pub retries: i64,
+    pub error: Option<String>,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -112,10 +128,43 @@ pub fn open(path: &Path) -> Result<Connection, String> {
     .map_err(|e| e.to_string())?;
     ensure_column(&conn, "documents", "tags")?;
     ensure_column(&conn, "documents", "summary")?;
+    // Repair legacy rows where Tesseract exited 0 with blank/form-feed-only output.
+    conn.execute(
+        "UPDATE documents SET ocr_status = 'kein_text' \
+         WHERE kind = 'bild' AND ocr_status = 'erledigt' \
+           AND TRIM(text, ' ' || char(9) || char(10) || char(13) || char(12)) = ''",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(conn)
 }
 
+fn format_text_preview(raw_preview: &str, raw_len: usize) -> (usize, String) {
+    let collapsed = raw_preview
+        .replace('\u{000c}', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        return (0, String::new());
+    }
+    let char_count = collapsed.chars().count();
+    let preview = if char_count > PREVIEW_MAX_CHARS {
+        let mut s: String = collapsed.chars().take(PREVIEW_MAX_CHARS).collect();
+        s.push('…');
+        s
+    } else if raw_len > 200 {
+        format!("{collapsed}…")
+    } else {
+        collapsed
+    };
+    (raw_len.max(char_count), preview)
+}
+
 fn row_to_info(row: &Row) -> rusqlite::Result<DocumentInfo> {
+    let raw_len = row.get::<_, i64>(7)?.max(0) as usize;
+    let raw_preview: String = row.get(8)?;
+    let (text_len, text_preview) = format_text_preview(&raw_preview, raw_len);
     Ok(DocumentInfo {
         name: row.get(0)?,
         size: row.get::<_, i64>(1)? as u64,
@@ -124,6 +173,8 @@ fn row_to_info(row: &Row) -> rusqlite::Result<DocumentInfo> {
         ocr_status: row.get(4)?,
         tags: row.get(5)?,
         summary: row.get(6)?,
+        text_len,
+        text_preview,
     })
 }
 
@@ -185,13 +236,81 @@ pub fn index_file(conn: &Connection, path: &Path) -> Result<DocumentInfo, String
     .map_err(|e| e.to_string())
 }
 
+fn normalize_path_key(path: &str) -> String {
+    let trimmed = path.trim();
+    let without_prefix = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed);
+    let mut normalized = String::with_capacity(without_prefix.len());
+    let mut prev_slash = false;
+    for ch in without_prefix.chars() {
+        let c = if ch == '\\' { '/' } else { ch };
+        if c == '/' {
+            if !prev_slash {
+                normalized.push('/');
+                prev_slash = true;
+            }
+        } else {
+            prev_slash = false;
+            for lower in c.to_lowercase() {
+                normalized.push(lower);
+            }
+        }
+    }
+    if normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
+}
+
 pub fn text_of(conn: &Connection, path: &str) -> Result<String, String> {
-    conn.query_row(
+    if let Ok(text) = conn.query_row(
         "SELECT text FROM documents WHERE path = ?1",
         params![path],
-        |r| r.get(0),
-    )
-    .map_err(|e| e.to_string())
+        |r| r.get::<_, String>(0),
+    ) {
+        return Ok(text);
+    }
+    let target = normalize_path_key(path);
+    let mut stmt = conn
+        .prepare("SELECT path, text FROM documents")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let (stored_path, text) = row.map_err(|e| e.to_string())?;
+        if normalize_path_key(&stored_path) == target {
+            return Ok(text);
+        }
+    }
+    Err("Dokument nicht im Index gefunden.".to_string())
+}
+
+pub fn text_by_path_or_name(conn: &Connection, path: &str, name: &str) -> Result<String, String> {
+    if !path.trim().is_empty() {
+        if let Ok(text) = text_of(conn, path) {
+            return Ok(text);
+        }
+    }
+    if !name.trim().is_empty() {
+        if let Ok(text) = conn.query_row(
+            "SELECT text FROM documents WHERE name = ?1 ORDER BY modified DESC LIMIT 1",
+            params![name],
+            |r| r.get::<_, String>(0),
+        ) {
+            return Ok(text);
+        }
+        if let Ok(text) = conn.query_row(
+            "SELECT text FROM documents WHERE LOWER(name) = LOWER(?1) ORDER BY modified DESC LIMIT 1",
+            params![name],
+            |r| r.get::<_, String>(0),
+        ) {
+            return Ok(text);
+        }
+    }
+    Err(format!("Dokument '{name}' wurde nicht im Index gefunden."))
 }
 
 pub fn list(conn: &Connection) -> Result<Vec<DocumentInfo>, String> {
@@ -336,13 +455,63 @@ pub fn finish_failure(conn: &Connection, id: i64, error: &str) -> Result<(), Str
     } else {
         "ausstehend"
     };
+    let safe_error = crate::logging::redact_secrets(error);
     conn.execute(
         "UPDATE ai_queue SET retries = ?2, status = ?3, error = ?4, updated_at = ?5 \
          WHERE id = ?1",
-        params![id, retries, status, error, now_secs()],
+        params![id, retries, status, safe_error, now_secs()],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn basename_from_path(path: &str) -> String {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
+
+pub fn recent_ai_tasks(conn: &Connection, limit: usize) -> Result<Vec<AiTaskInfo>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT q.id, COALESCE(d.name, ''), q.document_path, q.task, q.status, q.retries, q.error, q.updated_at \
+             FROM ai_queue q \
+             LEFT JOIN documents d ON d.path = q.document_path \
+             ORDER BY q.updated_at DESC, q.id DESC \
+             LIMIT ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![limit as i64], |r| {
+            let doc_name: String = r.get(1)?;
+            let doc_path: String = r.get(2)?;
+            let error: Option<String> = r.get(6)?;
+            Ok(AiTaskInfo {
+                id: r.get(0)?,
+                document_name: if doc_name.trim().is_empty() {
+                    basename_from_path(&doc_path)
+                } else {
+                    doc_name
+                },
+                task: r.get(3)?,
+                status: r.get(4)?,
+                retries: r.get(5)?,
+                error: error.map(|e| crate::logging::redact_secrets(&e)),
+                updated_at: r.get(7)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
 }
 
 fn count_status(conn: &Connection, status: &str) -> Result<usize, String> {
@@ -575,6 +744,118 @@ mod tests {
         assert_eq!(search(&conn, "Quittung").unwrap().len(), 0);
         // Original file on disk must remain untouched
         assert!(doc.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn document_info_includes_text_len_and_preview() {
+        let dir = temp_dir("preview");
+        let conn = open(&dir.join("test.db")).unwrap();
+
+        let short_doc = dir.join("kurz.txt");
+        fs::write(&short_doc, "  Hallo\n\tWelt  ").unwrap();
+        let short_info = index_file(&conn, &short_doc).unwrap();
+        assert_eq!(short_info.text_len, "Hallo\n\tWelt".len());
+        assert_eq!(short_info.text_preview, "Hallo Welt");
+
+        let long_doc = dir.join("lang.txt");
+        let long_text = "Wort ".repeat(80);
+        fs::write(&long_doc, &long_text).unwrap();
+        let long_info = index_file(&conn, &long_doc).unwrap();
+        assert!(long_info.text_len >= 399);
+        assert!(long_info.text_preview.ends_with('…'));
+        assert!(long_info.text_preview.chars().count() <= PREVIEW_MAX_CHARS + 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_by_path_or_name_handles_windows_paths_and_fallback() {
+        let dir = temp_dir("path-resilient");
+        let conn = open(&dir.join("test.db")).unwrap();
+        conn.execute(
+            "INSERT INTO documents (name, path, size, modified, kind, ocr_status, text) \
+             VALUES ('Scan_01.PNG', 'C:\\Users\\Gideon\\Dokumente\\Scan_01.PNG', 1200, 100, 'bild', 'erledigt', 'Erkannter OCR Text')",
+            [],
+        )
+        .unwrap();
+
+        // Different case and slash style
+        let found_norm = text_by_path_or_name(
+            &conn,
+            "c:/users/gideon/dokumente/scan_01.png",
+            "Scan_01.PNG",
+        )
+        .unwrap();
+        assert_eq!(found_norm, "Erkannter OCR Text");
+
+        // Verbatim prefix
+        let found_verbatim = text_by_path_or_name(
+            &conn,
+            r"\\?\C:\Users\Gideon\Dokumente\Scan_01.PNG",
+            "Scan_01.PNG",
+        )
+        .unwrap();
+        assert_eq!(found_verbatim, "Erkannter OCR Text");
+
+        // Fallback by filename when folder path changed
+        let found_by_name = text_by_path_or_name(
+            &conn,
+            r"D:\NeuerOrdner\scan_01.png",
+            "scan_01.png",
+        )
+        .unwrap();
+        assert_eq!(found_by_name, "Erkannter OCR Text");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_ai_tasks_returns_errors_and_windows_basenames() {
+        let dir = temp_dir("recent-ai");
+        let conn = open(&dir.join("test.db")).unwrap();
+        let win_path = r"C:\Users\Gideon\Ablage\rechnung.png";
+        enqueue_ai_tasks(&conn, win_path, "Rechnung 42 EUR").unwrap();
+        let pending = pending_tasks(&conn).unwrap();
+        finish_failure(
+            &conn,
+            pending[0].id,
+            "Mistral API Fehler 401 Unauthorized Bearer secret999",
+        )
+        .unwrap();
+
+        let recent = recent_ai_tasks(&conn, 10).unwrap();
+        assert_eq!(recent.len(), 2);
+        let failed_entry = recent.iter().find(|t| t.id == pending[0].id).unwrap();
+        assert_eq!(failed_entry.document_name, "rechnung.png");
+        assert_eq!(failed_entry.retries, 1);
+        let err = failed_entry.error.as_deref().unwrap();
+        assert!(err.contains("401"));
+        assert!(!err.contains("secret999"));
+        assert!(err.contains("[REDACTED]"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_repairs_legacy_empty_ocr_image_rows() {
+        let dir = temp_dir("repair-empty-ocr");
+        let db_file = dir.join("test.db");
+        {
+            let conn = open(&db_file).unwrap();
+            conn.execute(
+                "INSERT INTO documents (name, path, size, modified, kind, ocr_status, text) \
+                 VALUES ('leer.png', '/tmp/leer.png', 500, 10, 'bild', 'erledigt', ' \n\x0c ')",
+                [],
+            )
+            .unwrap();
+        }
+        let conn = open(&db_file).unwrap();
+        let docs = list(&conn).unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].ocr_status, "kein_text");
+        assert_eq!(docs[0].text_len, 0);
+        assert!(docs[0].text_preview.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
