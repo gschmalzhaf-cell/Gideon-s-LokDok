@@ -114,7 +114,7 @@ function createMetadataDraft(doc: DocumentInfo): MetadataDraft {
 }
 
 export function App() {
-  const [appVersion, setAppVersion] = useState("0.6.0");
+  const [appVersion, setAppVersion] = useState("0.7.0");
   const [activeTab, setActiveTab] = useState<NavTab>("documents");
   const [ablageDir, setAblageDir] = useState("");
   const [documents, setDocuments] = useState<DocumentInfo[]>([]);
@@ -1314,11 +1314,14 @@ export function App() {
     try {
       const count = await api.reprocessFailedOcr();
       await refreshAll();
+      if (selectedDoc) {
+        void loadDocumentText(selectedDoc.name);
+      }
       pushToast(
         "success",
         count > 0
-          ? `${count} gescannte(s) Bild(er) erfolgreich mit OCR nachbearbeitet.`
-          : "Keine fehlgeschlagenen Bild-OCR-Einträge vorhanden."
+          ? `${count} PDF(s) / Bild(er) erfolgreich mit OCR ausgelesen und für die KI-Analyse eingereiht.`
+          : "Keine weiteren Dokumente lokal per OCR lesbar – fehlende PDFs wurden für Mistral KI-OCR eingereiht."
       );
     } catch (e) {
       pushToast("error", String(e));
@@ -1327,12 +1330,48 @@ export function App() {
     }
   };
 
+  const handleReprocessDocumentOcr = async (doc: DocumentInfo) => {
+    setBusyAction(`ocr:${doc.name}`);
+    try {
+      const updated = await api.reprocessDocumentOcr(doc.name);
+      setDocuments((prev) => prev.map((d) => (d.name === updated.name ? updated : d)));
+      setSearchResults((prev) =>
+        prev ? prev.map((d) => (d.name === updated.name ? updated : d)) : null
+      );
+      await refreshAiStatus();
+      await loadDocumentText(updated.name);
+      if (updated.ocr_status === "erledigt" && updated.text_len > 0) {
+        pushToast(
+          "success",
+          `OCR erfolgreich: ${updated.text_len.toLocaleString("de-DE")} Zeichen erkannt und für KI-Analyse eingereiht.`
+        );
+      } else if (updated.kind === "pdf") {
+        pushToast(
+          "info",
+          "Lokal kein Text im PDF erkannt – Dokument wurde für automatisches Mistral PDF-OCR in die KI-Queue eingereiht."
+        );
+      } else {
+        pushToast(
+          "info",
+          `OCR abgeschlossen (${ocrStatusMeta(updated.ocr_status, updated.text_len).label}).`
+        );
+      }
+    } catch (e) {
+      pushToast("error", `OCR fehlgeschlagen: ${String(e)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const isBusy = busyAction !== null;
   const diagFailedCount = report ? report.checks.filter((c) => !c.ok).length : 0;
-  const failedImageOcrCount = useMemo(
+  const pendingOcrCount = useMemo(
     () =>
       documents.filter(
-        (d) => d.kind === "bild" && d.ocr_status.startsWith("fehler:")
+        (d) =>
+          (d.kind === "bild" && d.ocr_status.startsWith("fehler:")) ||
+          (d.kind === "pdf" &&
+            (d.ocr_status !== "erledigt" || d.text_len === 0))
       ).length,
     [documents]
   );
@@ -2637,11 +2676,30 @@ export function App() {
                         <div class="inspector-section">
                           <div class="inspector-section-title">
                             <span>Erkannter Volltext (OCR)</span>
-                            {docText.trim() && (
-                              <span>
-                                {docText.trim().length.toLocaleString("de-DE")} Zeichen
-                              </span>
-                            )}
+                            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                              {docText.trim() && (
+                                <span>
+                                  {docText.trim().length.toLocaleString("de-DE")} Zeichen
+                                </span>
+                              )}
+                              {(selectedDoc.kind === "pdf" || selectedDoc.kind === "bild") && (
+                                <button
+                                  id="btn-reprocess-doc-ocr"
+                                  type="button"
+                                  class="btn btn-sm"
+                                  onClick={() => void handleReprocessDocumentOcr(selectedDoc)}
+                                  disabled={isBusy}
+                                  title="Texterkennung (OCR) für dieses Dokument erneut ausführen und zur KI-Analyse einreihen"
+                                >
+                                  {busyAction === `ocr:${selectedDoc.name}` ? (
+                                    <span class="spinner" />
+                                  ) : (
+                                    <RefreshIcon size={12} />
+                                  )}
+                                  <span>OCR neu ausführen</span>
+                                </button>
+                              )}
+                            </div>
                           </div>
                           {loadingText ? (
                             <p class="muted-hint">Text wird geladen…</p>
@@ -2670,7 +2728,7 @@ export function App() {
                               <strong>Kein Text im Dokument erkannt</strong>
                               {selectedDoc.kind === "bild"
                                 ? "Tesseract hat das Bild analysiert, aber keinen lesbaren Text gefunden (z. B. reines Foto). Mistral KI Vision beschreibt und taggt das Bild trotzdem."
-                                : "In diesem Dokument wurde kein eingebetteter Text gefunden."}
+                                : "Lokal wurde kein Text im PDF erkannt. Klicke auf „OCR neu ausführen“ oder starte die Mistral KI-Queue (nutzt automatisch Mistral PDF-OCR)."}
                             </div>
                           ) : selectedDoc.ocr_status.startsWith("fehler:") ? (
                             <div class="ocr-error-box">
@@ -2682,8 +2740,9 @@ export function App() {
                           ) : selectedDoc.ocr_status === "uebersprungen" ? (
                             <div class="ocr-empty-box">
                               <strong>Kein automatisches OCR</strong>
-                              Für dieses Dateiformat wird aktuell keine automatische
-                              Texterkennung durchgeführt.
+                              {selectedDoc.kind === "pdf"
+                                ? "Dieses PDF wurde vor dem PDF-OCR-Update importiert. Klicke oben auf „OCR neu ausführen“."
+                                : "Für dieses Dateiformat wird aktuell keine automatische Texterkennung durchgeführt."}
                             </div>
                           ) : (
                             <div class="ocr-empty-box">
@@ -2770,9 +2829,9 @@ export function App() {
                     Extrahiert über{" "}
                     <code>{report?.ai_model || "mistral-small-latest"}</code> automatisch
                     strukturierte Felder (Art, Thema, Firma, Adressat, Auftrag,
-                    Rechnungsreferenz, Betrag, IBAN) für Stakeholder-Profile – und
-                    beschreibt &amp; taggt per <strong>Vision</strong> auch Fotos und Bilder
-                    ohne Text.
+                    Rechnungsreferenz, Betrag, IBAN) für Stakeholder-Profile, beschreibt
+                    Fotos per <strong>Vision</strong> und liest gescannte PDFs ohne lokalen
+                    Text automatisch per <strong>Mistral OCR</strong> (<code>mistral-ocr-latest</code>) aus.
                   </p>
                 </div>
                 <div class="page-header-actions">
@@ -3570,7 +3629,7 @@ export function App() {
                     </button>
                   )}
 
-                  {ocrStatus?.available && failedImageOcrCount > 0 && (
+                  {pendingOcrCount > 0 && (
                     <button
                       id="btn-reprocess-ocr"
                       type="button"
@@ -3584,7 +3643,7 @@ export function App() {
                         <RefreshIcon size={15} />
                       )}
                       <span>
-                        {failedImageOcrCount} fehlgeschlagene Bild(er) jetzt auslesen
+                        {pendingOcrCount} PDF(s) / Bild(er) jetzt per OCR auslesen
                       </span>
                     </button>
                   )}

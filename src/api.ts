@@ -397,7 +397,7 @@ let demoAi: AiStatus = {
 };
 
 const demoLogs: string[] = [
-  "[1798489750] INFO: LokDok v0.6.0 gestartet (windows / x86_64)",
+  "[1798489750] INFO: LokDok v0.7.0 gestartet (windows / x86_64)",
   "[1798489762] INFO: OCR abgeschlossen für Stromrechnung_Stadtwerke_2026.png (248 Zeichen erkannt)",
   "[1798489795] WARN: OCR lieferte keinen lesbaren Text für Urlaubsfoto_Ostsee.jpg -> Status kein_text (Vision-Analyse eingereiht)",
   "[1798489820] INFO: PDF-Textextraktion erfolgreich für Steuerbescheid_2025.pdf (241 Zeichen erkannt)",
@@ -1072,11 +1072,11 @@ export const api = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (isDemoMode()) return "0.6.0";
+    if (isDemoMode()) return "0.7.0";
     try {
       return await invoke<string>("get_app_version");
     } catch {
-      return "0.6.0";
+      return "0.7.0";
     }
   },
 
@@ -1184,6 +1184,15 @@ export const api = {
     return invoke<number>("reprocess_failed_ocr");
   },
 
+  async reprocessDocumentOcr(name: string): Promise<DocumentInfo> {
+    if (isDemoMode()) {
+      const found = demoDocs.find((d) => d.name === name);
+      if (!found) throw new Error(`Dokument '${name}' nicht gefunden.`);
+      return found;
+    }
+    return invoke<DocumentInfo>("reprocess_document_ocr", { name });
+  },
+
   async listenOcrProgress(
     handler: (progress: OcrSetupProgress) => void
   ): Promise<() => void> {
@@ -1204,33 +1213,33 @@ export const api = {
       const simulateAvailable = demoModeParam() === "update";
       return simulateAvailable
         ? {
-            current_version: "0.6.0",
-            latest_version: "0.7.0",
+            current_version: "0.7.0",
+            latest_version: "0.8.0",
             update_available: true,
-            release_title: "Gideon's LokDok v0.7.0 – Vorschau",
+            release_title: "Gideon's LokDok v0.8.0 – Vorschau",
             release_notes:
-              "## Neu in v0.7.0\n- Weitere Format-Parser\n- Verbesserte Export-Funktionen",
+              "## Neu in v0.8.0\n- Weitere Format-Parser\n- Verbesserte Export-Funktionen",
+            release_url:
+              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/tag/v0.8.0",
+            installer_name: "LokDok_0.8.0_x64-setup.exe",
+            installer_url:
+              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/download/v0.8.0/LokDok_0.8.0_x64-setup.exe",
+            installer_size: 5_480_200,
+            published_at: "2026-12-30T18:00:00Z",
+          }
+        : {
+            current_version: "0.7.0",
+            latest_version: "0.7.0",
+            update_available: false,
+            release_title: "Gideon's LokDok v0.7.0 – Vollständiges PDF-OCR",
+            release_notes: "Du verwendest bereits die neueste Version.",
             release_url:
               "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/tag/v0.7.0",
             installer_name: "LokDok_0.7.0_x64-setup.exe",
             installer_url:
               "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/download/v0.7.0/LokDok_0.7.0_x64-setup.exe",
-            installer_size: 5_480_200,
-            published_at: "2026-12-29T18:00:00Z",
-          }
-        : {
-            current_version: "0.6.0",
-            latest_version: "0.6.0",
-            update_available: false,
-            release_title: "Gideon's LokDok v0.6.0 – Stakeholder, Vision & Format-Protokoll",
-            release_notes: "Du verwendest bereits die neueste Version.",
-            release_url:
-              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/tag/v0.6.0",
-            installer_name: "LokDok_0.6.0_x64-setup.exe",
-            installer_url:
-              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/download/v0.6.0/LokDok_0.6.0_x64-setup.exe",
-            installer_size: 5_320_000,
-            published_at: "2026-12-29T13:00:00Z",
+            installer_size: 5_380_000,
+            published_at: "2026-12-29T14:30:00Z",
           };
     }
     return invoke<UpdateInfo>("check_for_update");

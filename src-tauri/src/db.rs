@@ -991,6 +991,12 @@ pub fn enqueue_analysis_task(
         )
         .map_err(|e| e.to_string())?;
     if existing > 0 {
+        conn.execute(
+            "UPDATE ai_queue SET payload = ?2, updated_at = ?3 \
+             WHERE document_path = ?1 AND task = 'analyze' AND status = 'ausstehend'",
+            params![document_path, text, now_secs()],
+        )
+        .map_err(|e| e.to_string())?;
         return Ok(0);
     }
     conn.execute(
@@ -1270,9 +1276,38 @@ pub fn retry_failed_tasks(conn: &Connection) -> Result<usize, String> {
     Ok(updated)
 }
 
+pub fn update_extracted_text(
+    conn: &Connection,
+    path: &str,
+    text: &str,
+    ocr_status: &str,
+) -> Result<(), String> {
+    let id = resolve_doc_id_by_path(conn, path)?;
+    conn.execute(
+        "UPDATE documents SET text = ?2, ocr_status = ?3 WHERE id = ?1",
+        params![id, text, ocr_status],
+    )
+    .map_err(|e| e.to_string())?;
+    sync_fts_row(conn, id)?;
+    conn.execute(
+        "UPDATE ai_queue SET payload = ?2, updated_at = ?3 \
+         WHERE document_path = ?1 AND status IN ('ausstehend', 'laeuft')",
+        params![path, text, now_secs()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn failed_ocr_paths(conn: &Connection) -> Result<Vec<String>, String> {
     let mut stmt = conn
-        .prepare("SELECT path FROM documents WHERE kind = 'bild' AND ocr_status LIKE 'fehler:%'")
+        .prepare(
+            "SELECT path FROM documents \
+             WHERE (kind = 'bild' AND ocr_status LIKE 'fehler:%') \
+                OR (kind = 'pdf' AND (ocr_status IN ('uebersprungen', 'kein_text') \
+                                      OR ocr_status LIKE 'fehler:%' \
+                                      OR TRIM(text) = '')) \
+             ORDER BY id",
+        )
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))
@@ -2197,6 +2232,73 @@ mod tests {
         assert_eq!(stakeholders[1].total_amount_cents, 37050);
         assert_eq!(stakeholders[1].roles.len(), 2);
         assert_eq!(stakeholders[1].documents[0].name, "brief.txt"); // newest doc_date first
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updates_extracted_text_and_selects_pdfs_needing_ocr() {
+        let dir = temp_dir("pdf-ocr-db");
+        let conn = open(&dir.join("test.db")).unwrap();
+
+        let p_legacy = dir.join("alt_scan.pdf").to_string_lossy().to_string();
+        let p_empty = dir.join("leer_scan.pdf").to_string_lossy().to_string();
+        let p_ok = dir.join("fertig.pdf").to_string_lossy().to_string();
+        let p_img_err = dir.join("bild_err.png").to_string_lossy().to_string();
+
+        conn.execute(
+            "INSERT INTO documents (name, path, size, modified, kind, ocr_status, text) \
+             VALUES ('alt_scan.pdf', ?1, 100, 1, 'pdf', 'uebersprungen', '')",
+            params![p_legacy],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO documents (name, path, size, modified, kind, ocr_status, text) \
+             VALUES ('leer_scan.pdf', ?1, 100, 2, 'pdf', 'kein_text', '')",
+            params![p_empty],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO documents (name, path, size, modified, kind, ocr_status, text) \
+             VALUES ('fertig.pdf', ?1, 100, 3, 'pdf', 'erledigt', 'Bereits erkannt')",
+            params![p_ok],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO documents (name, path, size, modified, kind, ocr_status, text) \
+             VALUES ('bild_err.png', ?1, 100, 4, 'bild', 'fehler: Tesseract fehlt', '')",
+            params![p_img_err],
+        )
+        .unwrap();
+
+        let paths = failed_ocr_paths(&conn).unwrap();
+        assert_eq!(paths.len(), 3);
+        assert!(paths.contains(&p_legacy));
+        assert!(paths.contains(&p_empty));
+        assert!(paths.contains(&p_img_err));
+        assert!(!paths.contains(&p_ok));
+
+        // Enqueue analyze with empty text, then persist OCR result -> FTS5 & queue payload update!
+        enqueue_analysis_task(&conn, &p_legacy, "pdf", "").unwrap();
+        update_extracted_text(
+            &conn,
+            &p_legacy,
+            "Stadtwerke Rechnung RE-2026-777 Betrag 450,00 EUR",
+            "erledigt",
+        )
+        .unwrap();
+
+        let hits = search(&conn, "RE-2026-777").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "alt_scan.pdf");
+        assert_eq!(hits[0].ocr_status, "erledigt");
+
+        let pending = pending_tasks(&conn).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].payload.contains("RE-2026-777"));
+
+        let remaining = failed_ocr_paths(&conn).unwrap();
+        assert!(!remaining.contains(&p_legacy));
 
         let _ = fs::remove_dir_all(&dir);
     }

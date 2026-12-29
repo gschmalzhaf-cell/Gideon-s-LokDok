@@ -62,15 +62,34 @@ fn update_document_metadata(
 }
 
 #[tauri::command]
-fn reanalyze_all_documents(app: tauri::AppHandle) -> Result<usize, String> {
-    let conn = db::open(&db::db_path(&app)?)?;
-    let count = db::enqueue_reanalyze_all(&conn)?;
-    logging::append(
-        &app,
-        "INFO",
-        &format!("Alle Dokumente zur KI-Analyse neu eingereiht: {count}"),
-    );
-    Ok(count)
+async fn reanalyze_all_documents(app: tauri::AppHandle) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db::db_path(&app)?)?;
+        let ocr_paths = db::failed_ocr_paths(&conn)?;
+        let mut re_ocrd = 0usize;
+        for path_str in ocr_paths {
+            let p = Path::new(&path_str);
+            if !p.is_file() {
+                continue;
+            }
+            if let Ok(info) = db::index_file(&conn, p) {
+                if info.ocr_status == "erledigt" {
+                    re_ocrd += 1;
+                }
+            }
+        }
+        let count = db::enqueue_reanalyze_all(&conn)?;
+        logging::append(
+            &app,
+            "INFO",
+            &format!(
+                "Alle Dokumente zur KI-Analyse neu eingereiht: {count} (davon {re_ocrd} per lokalem OCR nachgelesen)"
+            ),
+        );
+        Ok(count)
+    })
+    .await
+    .map_err(|e| format!("Neu-Analyse abgebrochen: {e}"))?
 }
 
 #[tauri::command]
@@ -167,7 +186,57 @@ fn execute_analyze_task(
         }
     }
 
-    ai::analyze_document(api_key, &file_name, &kind, &task.payload)
+    let mut effective_text = task.payload.clone();
+    if kind == "pdf" && effective_text.trim().is_empty() && path.is_file() {
+        // First retry local PDF OCR (embedded text, embedded scan images, or OS PDF renderer)
+        let runtime = ocr::resolve_runtime(Some(app));
+        let (local_text, local_status) = ocr::extract_text_with_runtime(path, "pdf", &runtime);
+        if !local_text.trim().is_empty() {
+            let _ = db::update_extracted_text(conn, &task.document_path, &local_text, &local_status);
+            effective_text = local_text;
+        } else {
+            // Layer 4 safety net: Mistral OCR API for scanned PDFs when local OCR returned no text
+            let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+            if file_size > 0 && file_size <= ai::MAX_OCR_PDF_BYTES as u64 {
+                match fs::read(path) {
+                    Ok(pdf_bytes) => match ai::ocr_pdf(api_key, &file_name, &pdf_bytes) {
+                        Ok(ocr_md) if !ocr_md.trim().is_empty() => {
+                            let _ = db::update_extracted_text(
+                                conn,
+                                &task.document_path,
+                                &ocr_md,
+                                "erledigt",
+                            );
+                            effective_text = ocr_md;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            logging::append(
+                                app,
+                                "WARN",
+                                &format!(
+                                    "Mistral PDF-OCR Fallback für '{}' fehlgeschlagen ({e}) – fahre mit Dateinamen-Analyse fort.",
+                                    file_name
+                                ),
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        logging::append(
+                            app,
+                            "WARN",
+                            &format!(
+                                "PDF '{}' für Mistral OCR nicht lesbar ({e}).",
+                                file_name
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    ai::analyze_document(api_key, &file_name, &kind, &effective_text)
 }
 
 #[tauri::command]
@@ -413,29 +482,64 @@ async fn reprocess_failed_ocr(app: tauri::AppHandle) -> Result<usize, String> {
         let conn = db::open(&db::db_path(&app)?)?;
         let paths = db::failed_ocr_paths(&conn)?;
         let mut updated = 0usize;
+        let mut queued_for_ai_ocr = 0usize;
         for path_str in paths {
             let p = std::path::Path::new(&path_str);
             if !p.is_file() {
                 continue;
             }
             if let Ok(info) = db::index_file(&conn, p) {
+                let text = db::text_of(&conn, &path_str).unwrap_or_default();
                 if info.ocr_status == "erledigt" {
-                    if let Ok(text) = db::text_of(&conn, &path_str) {
-                        let _ = db::enqueue_analysis_task(&conn, &path_str, &info.kind, &text);
-                    }
+                    let _ = db::enqueue_analysis_task(&conn, &path_str, &info.kind, &text);
                     updated += 1;
+                } else if info.kind == "pdf" {
+                    // Queue PDF for Layer-4 Mistral OCR fallback if local OCR could not extract text
+                    let _ = db::enqueue_analysis_task(&conn, &path_str, &info.kind, &text);
+                    queued_for_ai_ocr += 1;
                 }
             }
         }
         logging::append(
             &app,
             "INFO",
-            &format!("Fehlgeschlagene OCR-Bilder nachverarbeitet: {updated}"),
+            &format!(
+                "OCR-Nachverarbeitung abgeschlossen: {updated} PDF(s)/Bild(er) lokal ausgelesen, {queued_for_ai_ocr} PDF(s) für KI-OCR eingereiht"
+            ),
         );
         Ok(updated)
     })
     .await
     .map_err(|e| format!("Nachverarbeitung abgebrochen: {e}"))?
+}
+
+#[tauri::command]
+async fn reprocess_document_ocr(
+    app: tauri::AppHandle,
+    name: String,
+) -> Result<db::DocumentInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = storage::document_path(&app, &name)?;
+        if !path.is_file() {
+            return Err(format!("Datei '{name}' wurde in der Ablage nicht gefunden."));
+        }
+        let path_str = path.to_string_lossy().to_string();
+        let conn = db::open(&db::db_path(&app)?)?;
+        let info = db::index_file(&conn, &path)?;
+        let text = db::text_of(&conn, &path_str).unwrap_or_default();
+        let _ = db::enqueue_analysis_task(&conn, &path_str, &info.kind, &text);
+        logging::append(
+            &app,
+            "INFO",
+            &format!(
+                "OCR für '{}' neu ausgeführt (Status: {}, {} Zeichen)",
+                info.name, info.ocr_status, info.text_len
+            ),
+        );
+        Ok(info)
+    })
+    .await
+    .map_err(|e| format!("OCR-Nachverarbeitung abgebrochen: {e}"))?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -486,7 +590,8 @@ pub fn run() {
             setup_tesseract_ocr,
             get_auto_install_ocr,
             set_auto_install_ocr,
-            reprocess_failed_ocr
+            reprocess_failed_ocr,
+            reprocess_document_ocr
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gideon's LokDok");
