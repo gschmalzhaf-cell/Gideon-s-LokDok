@@ -588,8 +588,9 @@ export function ViewerModal({
                 </div>
                 <h3>Keine integrierte Vorschau für diesen Dateityp</h3>
                 <p>
-                  Dateityp <code>{preview.mime_type}</code> kann im Standardprogramm deines
-                  Systems geöffnet werden.
+                  Dateityp <code>{preview.mime_type}</code> wurde im Index gespeichert,
+                  getaggt und im Format-Protokoll (Diagnose) erfasst. Du kannst die Datei
+                  jederzeit im Standardprogramm deines Systems öffnen.
                 </p>
                 <button
                   type="button"
@@ -647,11 +648,22 @@ export function ViewerModal({
                 ) : extractedText.trim() ? (
                   <pre class="viewer-ocr-text">{extractedText}</pre>
                 ) : doc.ocr_status === "kein_text" ? (
-                  <div class="ocr-empty-box">
-                    <strong>Kein Text im Bild erkannt</strong>
-                    Tesseract OCR hat das Bild erfolgreich analysiert, aber keinen lesbaren
-                    Text gefunden (z. B. reines Foto, Grafik oder zu geringe Auflösung).
-                  </div>
+                  <>
+                    {doc.summary && (
+                      <div class="summary-box">
+                        <div class="inspector-section-title" style={{ marginBottom: "5px" }}>
+                          KI-Bildbeschreibung (Vision)
+                        </div>
+                        {doc.summary}
+                      </div>
+                    )}
+                    <div class="ocr-empty-box">
+                      <strong>Kein Text im Dokument erkannt</strong>
+                      {doc.kind === "bild"
+                        ? "Tesseract OCR hat das Bild analysiert, aber keinen lesbaren Text gefunden (z. B. reines Foto oder Grafik)."
+                        : "In diesem Dokument wurde kein direkt eingebetteter Text gefunden."}
+                    </div>
+                  </>
                 ) : doc.ocr_status.startsWith("fehler:") ? (
                   <div class="ocr-error-box">
                     <AlertCircleIcon size={16} />

@@ -7,18 +7,22 @@ import {
   folderBasename,
   formatBytes,
   formatDateTime,
+  formatDocDate,
+  formatIban,
   formatIsoDate,
   formatReportTimestamp,
   formatShortDate,
   kindLabel,
   logLineLevel,
   ocrStatusMeta,
+  parseAmountInput,
   parseTags,
 } from "./format";
 import {
   ActivityIcon,
   AlertCircleIcon,
   ArrowUpCircleIcon,
+  BuildingIcon,
   CheckCircleIcon,
   CheckIcon,
   ChevronDownIcon,
@@ -26,9 +30,12 @@ import {
   CopyIcon,
   DocumentKindIcon,
   DownloadIcon,
+  EditIcon,
   ExternalLinkIcon,
   EyeIcon,
   EyeOffIcon,
+  FileQuestionIcon,
+  FilterIcon,
   FolderIcon,
   KeyIcon,
   LogoIcon,
@@ -42,19 +49,24 @@ import {
   TerminalIcon,
   TrashIcon,
   UploadIcon,
+  UserIcon,
+  UsersIcon,
   XIcon,
 } from "./icons";
+import { StakeholdersView } from "./StakeholdersView";
 import type {
   AiStatus,
   AiTaskInfo,
   DiagnoseReport,
   DocumentInfo,
+  DocumentMetadataUpdate,
   DocumentPreview,
   KindFilter,
   NavTab,
   OcrSetupProgress,
   OcrStatus,
   SortOption,
+  StakeholderProfile,
   ToastItem,
   ToastTone,
   UpdateInfo,
@@ -62,15 +74,60 @@ import type {
 } from "./types";
 import { ViewerModal } from "./ViewerModal";
 
+type MetadataDraft = {
+  doc_type: string;
+  topic: string;
+  sender_company: string;
+  recipient: string;
+  order_ref: string;
+  invoice_ref: string;
+  amount_input: string;
+  iban: string;
+  doc_date: string;
+};
+
+const DOC_TYPE_SUGGESTIONS = [
+  "Rechnung",
+  "Angebot",
+  "Auftrag",
+  "Vertrag",
+  "Quittung",
+  "Bescheid",
+  "Brief",
+  "Bild / Foto",
+  "Notiz",
+  "Sonstiges",
+];
+
+function createMetadataDraft(doc: DocumentInfo): MetadataDraft {
+  return {
+    doc_type: doc.doc_type || "",
+    topic: doc.topic || "",
+    sender_company: doc.sender_company || "",
+    recipient: doc.recipient || "",
+    order_ref: doc.order_ref || "",
+    invoice_ref: doc.invoice_ref || "",
+    amount_input: doc.amount_display || "",
+    iban: doc.iban ? formatIban(doc.iban) : "",
+    doc_date: doc.doc_date || "",
+  };
+}
+
 export function App() {
-  const [appVersion, setAppVersion] = useState("0.5.0");
+  const [appVersion, setAppVersion] = useState("0.6.0");
   const [activeTab, setActiveTab] = useState<NavTab>("documents");
   const [ablageDir, setAblageDir] = useState("");
   const [documents, setDocuments] = useState<DocumentInfo[]>([]);
+  const [stakeholders, setStakeholders] = useState<StakeholderProfile[]>([]);
+  const [stakeholderJumpId, setStakeholderJumpId] = useState<string | null>(null);
   const [searchResults, setSearchResults] = useState<DocumentInfo[] | null>(null);
   const [query, setQuery] = useState("");
   const [kindFilter, setKindFilter] = useState<KindFilter>("alle");
   const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [docTypeFilter, setDocTypeFilter] = useState<string>("");
+  const [topicFilter, setTopicFilter] = useState<string>("");
+  const [companyFilter, setCompanyFilter] = useState<string>("");
+  const [recipientFilter, setRecipientFilter] = useState<string>("");
   const [sortBy, setSortBy] = useState<SortOption>("name");
 
   const [selectedName, setSelectedName] = useState<string | null>(null);
@@ -79,6 +136,18 @@ export function App() {
   const [loadingText, setLoadingText] = useState(false);
   const [newTagInput, setNewTagInput] = useState("");
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [editingMetadata, setEditingMetadata] = useState(false);
+  const [metadataDraft, setMetadataDraft] = useState<MetadataDraft>({
+    doc_type: "",
+    topic: "",
+    sender_company: "",
+    recipient: "",
+    order_ref: "",
+    invoice_ref: "",
+    amount_input: "",
+    iban: "",
+    doc_date: "",
+  });
 
   const [viewerDocName, setViewerDocName] = useState<string | null>(null);
   const [viewerPreview, setViewerPreview] = useState<DocumentPreview | null>(null);
@@ -99,6 +168,7 @@ export function App() {
 
   const [report, setReport] = useState<DiagnoseReport | null>(null);
   const [protocolCopied, setProtocolCopied] = useState(false);
+  const [formatProtocolCopied, setFormatProtocolCopied] = useState(false);
   const [logsExpanded, setLogsExpanded] = useState(true);
   const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -126,7 +196,7 @@ export function App() {
     setToasts((prev) => [...prev.slice(-3), { id, tone, message }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, tone === "error" ? 6500 : 4000);
+    }, tone === "error" ? 6500 : 4500);
   }, []);
 
   const dismissToast = useCallback((id: number) => {
@@ -152,6 +222,14 @@ export function App() {
     await refreshAiTasks();
   }, [refreshAiTasks]);
 
+  const refreshStakeholders = useCallback(async () => {
+    try {
+      setStakeholders(await api.listStakeholders());
+    } catch {
+      // Stakeholders view falls back gracefully if not yet populated.
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     try {
       const dir = await api.getAblageDir();
@@ -159,11 +237,16 @@ export function App() {
       const docs = dir ? await api.listDocuments() : [];
       setDocuments(docs);
       setSearchResults(null);
+      if (dir) {
+        await refreshStakeholders();
+      } else {
+        setStakeholders([]);
+      }
     } catch (e) {
       pushToast("error", `Daten konnten nicht geladen werden: ${String(e)}`);
     }
     await refreshAiStatus();
-  }, [pushToast, refreshAiStatus]);
+  }, [pushToast, refreshAiStatus, refreshStakeholders]);
 
   useEffect(() => {
     void refreshAll();
@@ -383,8 +466,10 @@ export function App() {
   useEffect(() => {
     if (activeTab === "ai") {
       void refreshAiStatus();
+    } else if (activeTab === "stakeholders") {
+      void refreshStakeholders();
     }
-  }, [activeTab, refreshAiStatus]);
+  }, [activeTab, refreshAiStatus, refreshStakeholders]);
 
   // Import helper supporting multiple paths (picker or drag & drop)
   const importPaths = useCallback(
@@ -396,14 +481,20 @@ export function App() {
       }
       setBusyAction("import");
       let imported = 0;
+      let unsupportedCount = 0;
       const errors: string[] = [];
       let lastImported: string | null = null;
+      let lastUnsupportedName: string | null = null;
       try {
         for (const source of paths) {
           try {
             const info = await api.importFile(source);
             imported++;
             lastImported = info.name;
+            if (info.kind === "sonstiges") {
+              unsupportedCount++;
+              lastUnsupportedName = info.name;
+            }
           } catch (e) {
             errors.push(String(e));
           }
@@ -414,12 +505,21 @@ export function App() {
           setActiveTab("documents");
         }
         if (imported > 0 && errors.length === 0) {
-          pushToast(
-            "success",
-            imported === 1
-              ? `Dokument „${lastImported}“ importiert und indexiert.`
-              : `${imported} Dokumente importiert und indexiert.`
-          );
+          if (unsupportedCount > 0) {
+            pushToast(
+              "info",
+              unsupportedCount === 1 && imported === 1
+                ? `„${lastUnsupportedName}“ wurde importiert, getaggt und im Format-Protokoll (Diagnose) erfasst, damit dieses Format ergänzt werden kann.`
+                : `${imported} Dateien importiert (${unsupportedCount} unbekannte Formate getaggt & im Diagnose-Format-Protokoll erfasst).`
+            );
+          } else {
+            pushToast(
+              "success",
+              imported === 1
+                ? `Dokument „${lastImported}“ importiert und indexiert.`
+                : `${imported} Dokumente importiert und indexiert.`
+            );
+          }
         } else if (imported > 0 && errors.length > 0) {
           pushToast(
             "info",
@@ -483,6 +583,7 @@ export function App() {
   useEffect(() => {
     setConfirmRemove(false);
     setNewTagInput("");
+    setEditingMetadata(false);
     if (!selectedDoc) {
       setDocText("");
       setDocTextError("");
@@ -566,13 +667,41 @@ export function App() {
     );
   }, [documents]);
 
+  // Distinct non-empty structured facet values across library
+  const facetOptions = useMemo(() => {
+    const collect = (getter: (d: DocumentInfo) => string) => {
+      const map = new Map<string, string>();
+      for (const d of documents) {
+        const val = (getter(d) || "").trim();
+        if (val) {
+          const key = val.toLowerCase();
+          if (!map.has(key)) map.set(key, val);
+        }
+      }
+      return [...map.values()].sort((a, b) => a.localeCompare(b, "de"));
+    };
+    return {
+      docTypes: collect((d) => d.doc_type),
+      topics: collect((d) => d.topic),
+      companies: collect((d) => d.sender_company),
+      recipients: collect((d) => d.recipient),
+    };
+  }, [documents]);
+
   // Kind counts for filter tabs
   const kindCounts = useMemo(() => {
-    const counts = { alle: activeList.length, bild: 0, text: 0, pdf: 0 };
+    const counts = {
+      alle: activeList.length,
+      bild: 0,
+      text: 0,
+      pdf: 0,
+      sonstiges: 0,
+    };
     for (const doc of activeList) {
       if (doc.kind === "bild") counts.bild++;
       else if (doc.kind === "text") counts.text++;
       else if (doc.kind === "pdf") counts.pdf++;
+      else counts.sonstiges++;
     }
     return counts;
   }, [activeList]);
@@ -581,13 +710,35 @@ export function App() {
   const visibleDocuments = useMemo(() => {
     let list = activeList;
     if (kindFilter !== "alle") {
-      list = list.filter((d) => d.kind === kindFilter);
+      list = list.filter((d) =>
+        kindFilter === "sonstiges"
+          ? d.kind !== "bild" && d.kind !== "text" && d.kind !== "pdf"
+          : d.kind === kindFilter
+      );
     }
     if (tagFilter) {
       const target = tagFilter.toLowerCase();
       list = list.filter((d) =>
         parseTags(d.tags).some((t) => t.toLowerCase() === target)
       );
+    }
+    if (docTypeFilter) {
+      const target = docTypeFilter.toLowerCase();
+      list = list.filter((d) => (d.doc_type || "").trim().toLowerCase() === target);
+    }
+    if (topicFilter) {
+      const target = topicFilter.toLowerCase();
+      list = list.filter((d) => (d.topic || "").trim().toLowerCase() === target);
+    }
+    if (companyFilter) {
+      const target = companyFilter.toLowerCase();
+      list = list.filter(
+        (d) => (d.sender_company || "").trim().toLowerCase() === target
+      );
+    }
+    if (recipientFilter) {
+      const target = recipientFilter.toLowerCase();
+      list = list.filter((d) => (d.recipient || "").trim().toLowerCase() === target);
     }
     const sorted = [...list];
     if (sortBy === "modified_desc") {
@@ -598,7 +749,26 @@ export function App() {
       sorted.sort((a, b) => a.name.localeCompare(b.name, "de", { numeric: true }));
     }
     return sorted;
-  }, [activeList, kindFilter, tagFilter, sortBy]);
+  }, [
+    activeList,
+    kindFilter,
+    tagFilter,
+    docTypeFilter,
+    topicFilter,
+    companyFilter,
+    recipientFilter,
+    sortBy,
+  ]);
+
+  const hasActiveFilters = Boolean(
+    query.trim() ||
+      kindFilter !== "alle" ||
+      tagFilter ||
+      docTypeFilter ||
+      topicFilter ||
+      companyFilter ||
+      recipientFilter
+  );
 
   // Actions
   const handleChooseAblage = async () => {
@@ -681,6 +851,10 @@ export function App() {
     setSearchResults(null);
     setKindFilter("alle");
     setTagFilter(null);
+    setDocTypeFilter("");
+    setTopicFilter("");
+    setCompanyFilter("");
+    setRecipientFilter("");
   };
 
   const handleExportPdf = async (doc: DocumentInfo) => {
@@ -907,6 +1081,63 @@ export function App() {
     }
   };
 
+  const handleStartEditMetadata = (doc: DocumentInfo) => {
+    setMetadataDraft(createMetadataDraft(doc));
+    setEditingMetadata(true);
+  };
+
+  const handleSaveMetadata = async (e: Event) => {
+    e.preventDefault();
+    if (!selectedDoc) return;
+    setBusyAction("metadata");
+    try {
+      const parsedAmount = parseAmountInput(metadataDraft.amount_input);
+      const payload: DocumentMetadataUpdate = {
+        doc_type: metadataDraft.doc_type.trim(),
+        topic: metadataDraft.topic.trim(),
+        sender_company: metadataDraft.sender_company.trim(),
+        recipient: metadataDraft.recipient.trim(),
+        order_ref: metadataDraft.order_ref.trim(),
+        invoice_ref: metadataDraft.invoice_ref.trim(),
+        amount_display: parsedAmount.amount_display,
+        amount_cents: parsedAmount.amount_cents,
+        currency: parsedAmount.currency,
+        iban: metadataDraft.iban.replace(/\s+/g, "").toUpperCase(),
+        doc_date: metadataDraft.doc_date.trim(),
+      };
+      const updated = await api.updateDocumentMetadata(selectedDoc.name, payload);
+      setDocuments((prev) => prev.map((d) => (d.name === updated.name ? updated : d)));
+      setSearchResults((prev) =>
+        prev ? prev.map((d) => (d.name === updated.name ? updated : d)) : null
+      );
+      setEditingMetadata(false);
+      await refreshStakeholders();
+      pushToast("success", "Dokumentdaten gespeichert.");
+    } catch (err) {
+      pushToast("error", `Dokumentdaten konnten nicht gespeichert werden: ${String(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleJumpToStakeholder = (nameOrId: string) => {
+    const clean = nameOrId.trim();
+    if (!clean) return;
+    setStakeholderJumpId(clean);
+    setActiveTab("stakeholders");
+  };
+
+  const handleFilterByStakeholder = (stakeholder: StakeholderProfile) => {
+    handleResetFilters();
+    const isSender = stakeholder.roles.some((r) => /absender|firma/i.test(r));
+    if (isSender) {
+      setCompanyFilter(stakeholder.name);
+    } else {
+      setRecipientFilter(stakeholder.name);
+    }
+    setActiveTab("documents");
+  };
+
   const handleRetryFailed = async () => {
     setBusyAction("retry");
     try {
@@ -920,6 +1151,24 @@ export function App() {
       pushToast("info", `${count} Aufgabe(n) erneut eingereiht.`);
     } catch (e) {
       pushToast("error", String(e));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleReanalyzeAll = async () => {
+    setBusyAction("reanalyze-all");
+    try {
+      const count = await api.reanalyzeAllDocuments();
+      await refreshAiStatus();
+      const msg =
+        count > 0
+          ? `${count} Dokument(e) für vollständige KI-Analyse (inkl. Vision & Stakeholder) in die Warteschlange eingereiht.`
+          : "Alle Dokumente befinden sich bereits in der Warteschlange oder es sind keine Dokumente vorhanden.";
+      setAiMessage(msg);
+      pushToast(count > 0 ? "success" : "info", msg);
+    } catch (e) {
+      pushToast("error", `Neu-Analyse konnte nicht gestartet werden: ${String(e)}`);
     } finally {
       setBusyAction(null);
     }
@@ -942,6 +1191,31 @@ export function App() {
       }
     } catch (e) {
       pushToast("error", `Protokoll konnte nicht erstellt werden: ${String(e)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCopyFormatProtocol = async () => {
+    setBusyAction("copy-format-protocol");
+    try {
+      const text = await api.getUnsupportedFormatsProtocol();
+      const ok = await copyToClipboard(text);
+      if (ok) {
+        setFormatProtocolCopied(true);
+        window.setTimeout(() => setFormatProtocolCopied(false), 2200);
+        pushToast(
+          "success",
+          "Format-Protokoll (nur technische Formatdaten, keine Inhalte) in die Zwischenablage kopiert."
+        );
+      } else {
+        pushToast(
+          "error",
+          "Format-Protokoll konnte nicht in die Zwischenablage kopiert werden."
+        );
+      }
+    } catch (e) {
+      pushToast("error", `Format-Protokoll konnte nicht erstellt werden: ${String(e)}`);
     } finally {
       setBusyAction(null);
     }
@@ -1106,6 +1380,17 @@ export function App() {
             <FolderIcon size={17} />
             <span class="nav-item-label">Dokumente</span>
             <span class="nav-badge">{documents.length}</span>
+          </button>
+
+          <button
+            id="nav-stakeholders"
+            type="button"
+            class={`nav-item ${activeTab === "stakeholders" ? "active" : ""}`}
+            onClick={() => setActiveTab("stakeholders")}
+          >
+            <UsersIcon size={17} />
+            <span class="nav-item-label">Stakeholder</span>
+            <span class="nav-badge">{stakeholders.length}</span>
           </button>
 
           <button
@@ -1341,8 +1626,9 @@ export function App() {
                   </div>
                   <h1>Willkommen bei Gideon's LokDok</h1>
                   <p class="onboarding-lead">
-                    Organisiere Scans, Rechnungen, PDFs und Notizen komplett lokal – ohne
-                    Cloud-Zwang. Du bestimmst selbst, in welchem Ordner deine Dateien liegen.
+                    Organisiere Scans, Rechnungen, PDFs, Fotos und Notizen komplett lokal –
+                    ohne Cloud-Zwang. Du bestimmst selbst, in welchem Ordner deine Dateien
+                    liegen.
                   </p>
 
                   <div class="steps-grid">
@@ -1356,18 +1642,18 @@ export function App() {
                     </div>
                     <div class="step-tile">
                       <div class="step-num">2</div>
-                      <div class="step-title">Ablegen &amp; OCR</div>
+                      <div class="step-title">Alle Formate ablegen</div>
                       <div class="step-desc">
-                        Ziehe Bilder, PDFs oder Textdateien einfach per Drag &amp; Drop ins
-                        Fenster.
+                        Ziehe Bilder, PDFs, Text- oder beliebige andere Dateien per Drag
+                        &amp; Drop ins Fenster.
                       </div>
                     </div>
                     <div class="step-tile">
                       <div class="step-num">3</div>
-                      <div class="step-title">Suchen &amp; Archivieren</div>
+                      <div class="step-title">Filtern &amp; Stakeholder</div>
                       <div class="step-desc">
-                        Finde Inhalte sofort per Volltextsuche, sortiere mit Tags und
-                        exportiere als PDF/A.
+                        Finde Inhalte sofort per Volltextsuche, Facetten-Filter und
+                        Stakeholder-Profilen.
                       </div>
                     </div>
                   </div>
@@ -1401,7 +1687,7 @@ export function App() {
                           class="search-input"
                           value={query}
                           onInput={(e) => setQuery(e.currentTarget.value)}
-                          placeholder="Volltext & Dateinamen durchsuchen…"
+                          placeholder="Volltext, Firma, Auftrag, Rechnung oder Tags suchen…"
                           aria-label="Dokumente durchsuchen"
                         />
                         {query ? (
@@ -1434,6 +1720,9 @@ export function App() {
                             ["bild", "Bilder", kindCounts.bild],
                             ["text", "Text", kindCounts.text],
                             ["pdf", "PDF", kindCounts.pdf],
+                            ...(kindCounts.sonstiges > 0 || kindFilter === "sonstiges"
+                              ? ([["sonstiges", "Sonstiges", kindCounts.sonstiges]] as const)
+                              : []),
                           ] as const
                         ).map(([value, label, count]) => (
                           <button
@@ -1480,6 +1769,100 @@ export function App() {
                         </select>
                       </div>
                     </div>
+
+                    {/* Compact Faceted Filters Row (only shows non-empty facets) */}
+                    {(facetOptions.docTypes.length > 0 ||
+                      facetOptions.topics.length > 0 ||
+                      facetOptions.companies.length > 0 ||
+                      facetOptions.recipients.length > 0 ||
+                      hasActiveFilters) && (
+                      <div class="facet-bar" aria-label="Facetten-Filter">
+                        <span class="facet-label">
+                          <FilterIcon size={12} />
+                          <span>Filter:</span>
+                        </span>
+
+                        {facetOptions.docTypes.length > 0 && (
+                          <select
+                            id="select-facet-type"
+                            class={`facet-select ${docTypeFilter ? "active" : ""}`}
+                            aria-label="Nach Art filtern"
+                            value={docTypeFilter}
+                            onChange={(e) => setDocTypeFilter(e.currentTarget.value)}
+                          >
+                            <option value="">Art: Alle</option>
+                            {facetOptions.docTypes.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                        {facetOptions.topics.length > 0 && (
+                          <select
+                            id="select-facet-topic"
+                            class={`facet-select ${topicFilter ? "active" : ""}`}
+                            aria-label="Nach Thema filtern"
+                            value={topicFilter}
+                            onChange={(e) => setTopicFilter(e.currentTarget.value)}
+                          >
+                            <option value="">Thema: Alle</option>
+                            {facetOptions.topics.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                        {facetOptions.companies.length > 0 && (
+                          <select
+                            id="select-facet-company"
+                            class={`facet-select ${companyFilter ? "active" : ""}`}
+                            aria-label="Nach Firma oder Absender filtern"
+                            value={companyFilter}
+                            onChange={(e) => setCompanyFilter(e.currentTarget.value)}
+                          >
+                            <option value="">Firma: Alle</option>
+                            {facetOptions.companies.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                        {facetOptions.recipients.length > 0 && (
+                          <select
+                            id="select-facet-recipient"
+                            class={`facet-select ${recipientFilter ? "active" : ""}`}
+                            aria-label="Nach Adressat filtern"
+                            value={recipientFilter}
+                            onChange={(e) => setRecipientFilter(e.currentTarget.value)}
+                          >
+                            <option value="">Adressat: Alle</option>
+                            {facetOptions.recipients.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                        {hasActiveFilters && (
+                          <button
+                            id="btn-reset-filters"
+                            type="button"
+                            class="btn btn-sm"
+                            onClick={handleResetFilters}
+                          >
+                            <XIcon size={12} />
+                            <span>Filter zurücksetzen</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {searchResults !== null && (
@@ -1509,15 +1892,17 @@ export function App() {
                         </div>
                         <h2>Noch keine Dokumente im Index</h2>
                         <p>
-                          Ziehe Dateien einfach per Drag &amp; Drop in dieses Fenster oder
-                          wähle sie über den Dateidialog aus.
+                          Ziehe beliebige Dateien einfach per Drag &amp; Drop in dieses
+                          Fenster oder wähle sie über den Dateidialog aus.
                         </p>
                         <div class="format-pills">
-                          {["PNG", "JPG", "TIFF", "PDF", "TXT", "MD"].map((ext) => (
-                            <span key={ext} class="format-pill">
-                              {ext}
-                            </span>
-                          ))}
+                          {["PNG", "JPG", "TIFF", "PDF", "TXT", "MD", "+ ALLE FORMATE"].map(
+                            (ext) => (
+                              <span key={ext} class="format-pill">
+                                {ext}
+                              </span>
+                            )
+                          )}
                         </div>
                         <div class="empty-actions">
                           <button
@@ -1569,7 +1954,16 @@ export function App() {
                           const canExportPdf = doc.ocr_status === "erledigt";
                           const showOcrSnippet =
                             Boolean(doc.text_preview?.trim()) &&
-                            (doc.kind === "bild" || doc.kind === "text");
+                            (doc.kind === "bild" ||
+                              doc.kind === "text" ||
+                              doc.kind === "pdf");
+                          const hasStructPills = Boolean(
+                            doc.doc_type ||
+                              doc.sender_company ||
+                              doc.amount_display ||
+                              doc.order_ref ||
+                              doc.invoice_ref
+                          );
                           return (
                             <li
                               key={doc.name}
@@ -1593,7 +1987,11 @@ export function App() {
                                   <span class="meta-dot" />
                                   <span>{formatBytes(doc.size)}</span>
                                   <span class="meta-dot" />
-                                  <span>{formatShortDate(doc.modified)}</span>
+                                  <span>
+                                    {doc.doc_date
+                                      ? formatDocDate(doc.doc_date)
+                                      : formatShortDate(doc.modified)}
+                                  </span>
                                   <span class="meta-dot" />
                                   <span
                                     class={`status-pill ${ocr.tone}`}
@@ -1602,6 +2000,46 @@ export function App() {
                                     {ocr.label}
                                   </span>
                                 </div>
+
+                                {hasStructPills && (
+                                  <div class="doc-struct-row">
+                                    {doc.doc_type && (
+                                      <span class="meta-pill type" title="Dokumentart">
+                                        {doc.doc_type}
+                                      </span>
+                                    )}
+                                    {doc.sender_company && (
+                                      <span
+                                        class="meta-pill company"
+                                        title={`Firma / Absender: ${doc.sender_company}`}
+                                      >
+                                        <BuildingIcon size={11} />
+                                        <span>{doc.sender_company}</span>
+                                      </span>
+                                    )}
+                                    {doc.amount_display && (
+                                      <span class="meta-pill amount" title="Betrag">
+                                        {doc.amount_display}
+                                      </span>
+                                    )}
+                                    {doc.order_ref && (
+                                      <span
+                                        class="meta-pill ref"
+                                        title={`Auftrags-/Kundennummer: ${doc.order_ref}`}
+                                      >
+                                        Auftrag: {doc.order_ref}
+                                      </span>
+                                    )}
+                                    {doc.invoice_ref && (
+                                      <span
+                                        class="meta-pill ref"
+                                        title={`Rechnungsreferenz: ${doc.invoice_ref}`}
+                                      >
+                                        Rg.: {doc.invoice_ref}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
 
                                 {doc.summary && <p class="doc-summary">{doc.summary}</p>}
 
@@ -1612,7 +2050,11 @@ export function App() {
                                   >
                                     <div class="doc-ocr-snippet-inner">
                                       <span class="doc-ocr-snippet-label">
-                                        {doc.kind === "bild" ? "OCR" : "Text"}
+                                        {doc.kind === "bild"
+                                          ? "OCR"
+                                          : doc.kind === "pdf"
+                                          ? "PDF"
+                                          : "Text"}
                                       </span>
                                       <span>{doc.text_preview}</span>
                                     </div>
@@ -1793,6 +2235,346 @@ export function App() {
                           )}
                         </div>
 
+                        {/* Structured Document Metadata (Erfasste Dokumentdaten) */}
+                        <div class="inspector-section" id="inspector-structured-data">
+                          <div class="inspector-section-title">
+                            <span>Erfasste Dokumentdaten</span>
+                            {!editingMetadata && (
+                              <button
+                                id="btn-edit-metadata"
+                                type="button"
+                                class="btn btn-sm"
+                                onClick={() => handleStartEditMetadata(selectedDoc)}
+                                disabled={isBusy}
+                                title="Dokumentdaten manuell bearbeiten oder ergänzen"
+                              >
+                                <EditIcon size={12} />
+                                <span>Bearbeiten</span>
+                              </button>
+                            )}
+                          </div>
+
+                          {editingMetadata ? (
+                            <form
+                              id="form-edit-metadata"
+                              class="struct-edit-form"
+                              onSubmit={handleSaveMetadata}
+                            >
+                              <div class="struct-field-grid">
+                                <div class="struct-field">
+                                  <label for="meta-doc-type">Art</label>
+                                  <input
+                                    id="meta-doc-type"
+                                    type="text"
+                                    list="doc-type-options"
+                                    class="text-input"
+                                    value={metadataDraft.doc_type}
+                                    onInput={(e) =>
+                                      setMetadataDraft((prev) => ({
+                                        ...prev,
+                                        doc_type: e.currentTarget.value,
+                                      }))
+                                    }
+                                    placeholder="z. B. Rechnung"
+                                  />
+                                  <datalist id="doc-type-options">
+                                    {DOC_TYPE_SUGGESTIONS.map((opt) => (
+                                      <option key={opt} value={opt} />
+                                    ))}
+                                  </datalist>
+                                </div>
+                                <div class="struct-field">
+                                  <label for="meta-topic">Thema</label>
+                                  <input
+                                    id="meta-topic"
+                                    type="text"
+                                    class="text-input"
+                                    value={metadataDraft.topic}
+                                    onInput={(e) =>
+                                      setMetadataDraft((prev) => ({
+                                        ...prev,
+                                        topic: e.currentTarget.value,
+                                      }))
+                                    }
+                                    placeholder="z. B. Strom & Energie"
+                                  />
+                                </div>
+                              </div>
+
+                              <div class="struct-field">
+                                <label for="meta-sender">Firma / Absender</label>
+                                <input
+                                  id="meta-sender"
+                                  type="text"
+                                  class="text-input"
+                                  value={metadataDraft.sender_company}
+                                  onInput={(e) =>
+                                    setMetadataDraft((prev) => ({
+                                      ...prev,
+                                      sender_company: e.currentTarget.value,
+                                    }))
+                                  }
+                                  placeholder="z. B. Stadtwerke Musterstadt GmbH"
+                                />
+                              </div>
+
+                              <div class="struct-field">
+                                <label for="meta-recipient">Adressat</label>
+                                <input
+                                  id="meta-recipient"
+                                  type="text"
+                                  class="text-input"
+                                  value={metadataDraft.recipient}
+                                  onInput={(e) =>
+                                    setMetadataDraft((prev) => ({
+                                      ...prev,
+                                      recipient: e.currentTarget.value,
+                                    }))
+                                  }
+                                  placeholder="z. B. Gideon Schmalzhaf"
+                                />
+                              </div>
+
+                              <div class="struct-field-grid">
+                                <div class="struct-field">
+                                  <label for="meta-order-ref">Auftragsnummer</label>
+                                  <input
+                                    id="meta-order-ref"
+                                    type="text"
+                                    class="text-input"
+                                    value={metadataDraft.order_ref}
+                                    onInput={(e) =>
+                                      setMetadataDraft((prev) => ({
+                                        ...prev,
+                                        order_ref: e.currentTarget.value,
+                                      }))
+                                    }
+                                    placeholder="z. B. KD-408219"
+                                  />
+                                </div>
+                                <div class="struct-field">
+                                  <label for="meta-invoice-ref">Rechnungsreferenz</label>
+                                  <input
+                                    id="meta-invoice-ref"
+                                    type="text"
+                                    class="text-input"
+                                    value={metadataDraft.invoice_ref}
+                                    onInput={(e) =>
+                                      setMetadataDraft((prev) => ({
+                                        ...prev,
+                                        invoice_ref: e.currentTarget.value,
+                                      }))
+                                    }
+                                    placeholder="z. B. RE-2026-88412"
+                                  />
+                                </div>
+                              </div>
+
+                              <div class="struct-field-grid">
+                                <div class="struct-field">
+                                  <label for="meta-amount">Betrag</label>
+                                  <input
+                                    id="meta-amount"
+                                    type="text"
+                                    class="text-input"
+                                    value={metadataDraft.amount_input}
+                                    onInput={(e) =>
+                                      setMetadataDraft((prev) => ({
+                                        ...prev,
+                                        amount_input: e.currentTarget.value,
+                                      }))
+                                    }
+                                    placeholder="z. B. 984,20 EUR"
+                                  />
+                                </div>
+                                <div class="struct-field">
+                                  <label for="meta-doc-date">Datum</label>
+                                  <input
+                                    id="meta-doc-date"
+                                    type="text"
+                                    class="text-input"
+                                    value={metadataDraft.doc_date}
+                                    onInput={(e) =>
+                                      setMetadataDraft((prev) => ({
+                                        ...prev,
+                                        doc_date: e.currentTarget.value,
+                                      }))
+                                    }
+                                    placeholder="JJJJ-MM-TT"
+                                  />
+                                </div>
+                              </div>
+
+                              <div class="struct-field">
+                                <label for="meta-iban">Kontonummer (IBAN)</label>
+                                <input
+                                  id="meta-iban"
+                                  type="text"
+                                  class="text-input"
+                                  value={metadataDraft.iban}
+                                  onInput={(e) =>
+                                    setMetadataDraft((prev) => ({
+                                      ...prev,
+                                      iban: e.currentTarget.value,
+                                    }))
+                                  }
+                                  placeholder="DE89 3704 0044 0532 0130 00"
+                                />
+                              </div>
+
+                              <div class="struct-edit-actions">
+                                <button
+                                  id="btn-cancel-metadata"
+                                  type="button"
+                                  class="btn btn-sm"
+                                  onClick={() => setEditingMetadata(false)}
+                                  disabled={isBusy}
+                                >
+                                  Abbrechen
+                                </button>
+                                <button
+                                  id="btn-save-metadata"
+                                  type="submit"
+                                  class="btn btn-primary btn-sm"
+                                  disabled={isBusy}
+                                >
+                                  {busyAction === "metadata" ? (
+                                    <span class="spinner" />
+                                  ) : (
+                                    <CheckIcon size={13} />
+                                  )}
+                                  <span>Speichern</span>
+                                </button>
+                              </div>
+                            </form>
+                          ) : selectedDoc.doc_type ||
+                            selectedDoc.topic ||
+                            selectedDoc.sender_company ||
+                            selectedDoc.recipient ||
+                            selectedDoc.order_ref ||
+                            selectedDoc.invoice_ref ||
+                            selectedDoc.amount_display ||
+                            selectedDoc.iban ||
+                            selectedDoc.doc_date ? (
+                            <div class="struct-card">
+                              {selectedDoc.doc_type && (
+                                <div class="struct-row">
+                                  <span class="struct-row-label">Art</span>
+                                  <span class="struct-row-val">
+                                    <span class="meta-pill type">
+                                      {selectedDoc.doc_type}
+                                    </span>
+                                  </span>
+                                </div>
+                              )}
+                              {selectedDoc.topic && (
+                                <div class="struct-row">
+                                  <span class="struct-row-label">Thema</span>
+                                  <span class="struct-row-val">{selectedDoc.topic}</span>
+                                </div>
+                              )}
+                              {selectedDoc.sender_company && (
+                                <div class="struct-row">
+                                  <span class="struct-row-label">Firma / Absender</span>
+                                  <span class="struct-row-val">
+                                    <button
+                                      type="button"
+                                      class="struct-stakeholder-btn"
+                                      onClick={() =>
+                                        handleJumpToStakeholder(selectedDoc.sender_company)
+                                      }
+                                      title="Zum Stakeholder-Profil wechseln"
+                                    >
+                                      <BuildingIcon size={12} />
+                                      <span>{selectedDoc.sender_company}</span>
+                                    </button>
+                                  </span>
+                                </div>
+                              )}
+                              {selectedDoc.recipient && (
+                                <div class="struct-row">
+                                  <span class="struct-row-label">Adressat</span>
+                                  <span class="struct-row-val">
+                                    <button
+                                      type="button"
+                                      class="struct-stakeholder-btn"
+                                      onClick={() =>
+                                        handleJumpToStakeholder(selectedDoc.recipient)
+                                      }
+                                      title="Zum Stakeholder-Profil wechseln"
+                                    >
+                                      <UserIcon size={12} />
+                                      <span>{selectedDoc.recipient}</span>
+                                    </button>
+                                  </span>
+                                </div>
+                              )}
+                              {selectedDoc.order_ref && (
+                                <div class="struct-row">
+                                  <span class="struct-row-label">Auftragsnummer</span>
+                                  <span class="struct-row-val mono">
+                                    {selectedDoc.order_ref}
+                                  </span>
+                                </div>
+                              )}
+                              {selectedDoc.invoice_ref && (
+                                <div class="struct-row">
+                                  <span class="struct-row-label">Rechnungsreferenz</span>
+                                  <span class="struct-row-val mono">
+                                    {selectedDoc.invoice_ref}
+                                  </span>
+                                </div>
+                              )}
+                              {selectedDoc.amount_display && (
+                                <div class="struct-row">
+                                  <span class="struct-row-label">Betrag</span>
+                                  <span class="struct-row-val">
+                                    <span class="meta-pill amount">
+                                      {selectedDoc.amount_display}
+                                    </span>
+                                  </span>
+                                </div>
+                              )}
+                              {selectedDoc.iban && (
+                                <div class="struct-row">
+                                  <span class="struct-row-label">Kontonummer (IBAN)</span>
+                                  <span class="struct-row-val mono">
+                                    <span>{formatIban(selectedDoc.iban)}</span>
+                                    <button
+                                      type="button"
+                                      class="icon-btn"
+                                      style={{ width: "24px", height: "24px" }}
+                                      onClick={() =>
+                                        void handleCopyPlainText(
+                                          formatIban(selectedDoc.iban),
+                                          `IBAN ${formatIban(selectedDoc.iban)} kopiert.`
+                                        )
+                                      }
+                                      title="IBAN kopieren"
+                                      aria-label="IBAN kopieren"
+                                    >
+                                      <CopyIcon size={13} />
+                                    </button>
+                                  </span>
+                                </div>
+                              )}
+                              {selectedDoc.doc_date && (
+                                <div class="struct-row">
+                                  <span class="struct-row-label">Datum</span>
+                                  <span class="struct-row-val">
+                                    {formatDocDate(selectedDoc.doc_date)}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <p class="muted-hint">
+                              Noch keine strukturierten Dokumentdaten erfasst. Klicke auf
+                              „Bearbeiten“ oder analysiere das Dokument über Mistral KI.
+                            </p>
+                          )}
+                        </div>
+
                         {/* AI Summary */}
                         <div class="inspector-section">
                           <div class="inspector-section-title">Zusammenfassung</div>
@@ -1885,9 +2667,10 @@ export function App() {
                             <div class="ocr-preview-box">{docText}</div>
                           ) : selectedDoc.ocr_status === "kein_text" ? (
                             <div class="ocr-empty-box">
-                              <strong>Kein Text im Bild erkannt</strong>
-                              Tesseract hat das Bild analysiert, aber keinen lesbaren Text
-                              gefunden (z. B. reines Foto oder Grafik).
+                              <strong>Kein Text im Dokument erkannt</strong>
+                              {selectedDoc.kind === "bild"
+                                ? "Tesseract hat das Bild analysiert, aber keinen lesbaren Text gefunden (z. B. reines Foto). Mistral KI Vision beschreibt und taggt das Bild trotzdem."
+                                : "In diesem Dokument wurde kein eingebetteter Text gefunden."}
                             </div>
                           ) : selectedDoc.ocr_status.startsWith("fehler:") ? (
                             <div class="ocr-error-box">
@@ -1959,6 +2742,23 @@ export function App() {
           </>
         )}
 
+        {/* Stakeholders Profile View */}
+        {activeTab === "stakeholders" && (
+          <StakeholdersView
+            stakeholders={stakeholders}
+            initialSelectedId={stakeholderJumpId}
+            onClearInitialSelected={() => setStakeholderJumpId(null)}
+            onOpenViewer={(name) => handleOpenViewer(name)}
+            onOpenDocumentInLibrary={(name) => {
+              setSelectedName(name);
+              setActiveTab("documents");
+            }}
+            onFilterLibraryByStakeholder={handleFilterByStakeholder}
+            onCopyText={(text, label) => void handleCopyPlainText(text, label)}
+            onOpenAiTab={() => setActiveTab("ai")}
+          />
+        )}
+
         {/* Mistral KI View */}
         {activeTab === "ai" && (
           <div class="page-scroll">
@@ -1967,12 +2767,30 @@ export function App() {
                 <div>
                   <h1>Mistral KI &amp; Warteschlange</h1>
                   <p>
-                    Automatische Verschlagwortung und Zusammenfassungen über{" "}
-                    <code>{report?.ai_model || "mistral-small-latest"}</code> – mit
-                    persistenter Offline-Warteschlange.
+                    Extrahiert über{" "}
+                    <code>{report?.ai_model || "mistral-small-latest"}</code> automatisch
+                    strukturierte Felder (Art, Thema, Firma, Adressat, Auftrag,
+                    Rechnungsreferenz, Betrag, IBAN) für Stakeholder-Profile – und
+                    beschreibt &amp; taggt per <strong>Vision</strong> auch Fotos und Bilder
+                    ohne Text.
                   </p>
                 </div>
                 <div class="page-header-actions">
+                  <button
+                    id="btn-reanalyze-all"
+                    type="button"
+                    class="btn btn-soft"
+                    onClick={handleReanalyzeAll}
+                    disabled={isBusy || documents.length === 0}
+                    title="Alle vorhandenen Dokumente und Fotos erneut für strukturierte Felder, Vision-Beschreibung & Stakeholder einreihen"
+                  >
+                    {busyAction === "reanalyze-all" ? (
+                      <span class="spinner" />
+                    ) : (
+                      <RefreshIcon size={15} />
+                    )}
+                    <span>Alle Dokumente neu analysieren</span>
+                  </button>
                   {aiStatus.failed > 0 && (
                     <button
                       id="btn-retry-ai"
@@ -2026,7 +2844,7 @@ export function App() {
                     <span>Erledigt</span>
                   </div>
                   <div class="kpi-value ok">{aiStatus.done}</div>
-                  <div class="kpi-sub">Tags &amp; Zusammenfassungen erzeugt</div>
+                  <div class="kpi-sub">Strukturierte Felder, Vision &amp; Tags erzeugt</div>
                 </div>
                 <div class="kpi-card">
                   <div class="kpi-label">
@@ -2371,6 +3189,25 @@ export function App() {
                                     </span>
                                   </button>
                                 )}
+                                {hint.action === "copy-formats" && (
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm btn-soft"
+                                    onClick={handleCopyFormatProtocol}
+                                    disabled={isBusy}
+                                  >
+                                    {formatProtocolCopied ? (
+                                      <CheckIcon size={14} />
+                                    ) : (
+                                      <CopyIcon size={14} />
+                                    )}
+                                    <span>
+                                      {formatProtocolCopied
+                                        ? "Kopiert!"
+                                        : hint.actionLabel}
+                                    </span>
+                                  </button>
+                                )}
                               </div>
                             )}
                           </div>
@@ -2378,6 +3215,92 @@ export function App() {
                       );
                     })}
                   </div>
+
+                  {/* Unbekannte Dateiformate (Format-Protokoll) */}
+                  {(report.unsupported_formats ?? []).length > 0 && (
+                    <section class="panel-card" id="diag-unsupported-formats">
+                      <div class="panel-card-head">
+                        <div class="ai-task-title">
+                          <FileQuestionIcon size={18} />
+                          <h2>Unbekannte Dateiformate (Format-Protokoll)</h2>
+                          <span class="status-pill warn">
+                            {report.unsupported_formats.length}{" "}
+                            {report.unsupported_formats.length === 1
+                              ? "Format"
+                              : "Formate"}
+                          </span>
+                        </div>
+                        <button
+                          id="btn-copy-format-protocol"
+                          type="button"
+                          class="btn btn-primary btn-sm"
+                          onClick={handleCopyFormatProtocol}
+                          disabled={isBusy}
+                          title="Technische Format-Metadaten (ohne Dokumentinhalte oder API-Schlüssel) zum Weiterleiten kopieren"
+                        >
+                          {busyAction === "copy-format-protocol" ? (
+                            <span class="spinner" />
+                          ) : formatProtocolCopied ? (
+                            <CheckIcon size={14} />
+                          ) : (
+                            <CopyIcon size={14} />
+                          )}
+                          <span>
+                            {formatProtocolCopied
+                              ? "Format-Protokoll kopiert!"
+                              : "Format-Protokoll kopieren"}
+                          </span>
+                        </button>
+                      </div>
+
+                      <p class="panel-desc">
+                        Diese importierten Dateitypen werden bereits gespeichert und getaggt,
+                        haben aber noch keinen eigenen Text-/Vorschau-Parser. Mit{" "}
+                        <strong>„Format-Protokoll kopieren“</strong> erhältst du nur
+                        technische Datei-Metadaten (Endung, Dateigröße, MIME-Vermutung,
+                        Magic-Bytes – keine privaten Inhalte), um die Unterstützung leicht
+                        zu ergänzen.
+                      </p>
+
+                      <div class="format-proto-list">
+                        {report.unsupported_formats.map((entry) => (
+                          <div key={entry.extension} class="format-proto-item">
+                            <div class="format-proto-head">
+                              <div class="format-proto-ext-group">
+                                <span class="format-proto-ext">
+                                  .{entry.extension.replace(/^\./, "")}
+                                </span>
+                                <strong>{entry.sample_file_name}</strong>
+                              </div>
+                              <span class="status-pill muted">{entry.count}× erfasst</span>
+                            </div>
+                            <div class="format-proto-grid">
+                              <div>
+                                <div class="format-proto-cell-label">Dateigröße</div>
+                                <div class="format-proto-mono">
+                                  {formatBytes(entry.size)}
+                                </div>
+                              </div>
+                              <div>
+                                <div class="format-proto-cell-label">Vermuteter MIME-Typ</div>
+                                <div class="format-proto-mono">
+                                  {entry.guessed_mime || "unbekannt"}
+                                </div>
+                              </div>
+                              <div>
+                                <div class="format-proto-cell-label">
+                                  Magic-Bytes (Header)
+                                </div>
+                                <div class="format-proto-mono">
+                                  {entry.magic_hex || "–"}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  )}
 
                   {/* KI-Warteschlangen-Fehler */}
                   {(() => {

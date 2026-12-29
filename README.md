@@ -8,12 +8,18 @@ selbstbestimmter Ablage und ohne Cloud-Zwang.
 - **100 % lokal**: Dokumente, Index und Ablage bleiben auf dem eigenen PC.
 - **Selbstbestimmte Ablage**: Der Ablageort und die Ordnerstruktur werden vom
   Benutzer bestimmt, nicht vom Programm erzwungen.
-- **Mistral KI-Anbindung**: Automatische Verschlagwortung, Klassifikation und
-  Zusammenfassungen – auch offline nutzbar über eine persistente Aufgabe-Queue,
-  die bei fehlender Internetverbindung später abgearbeitet wird.
-- **Import von Bild- und Textdateien**: Scans, Fotos, PDFs und Textdateien.
-- **Diagnosefunktion**: Selbsttest und protokollierte Fehleranalyse bei Problemen.
-- **Performance**: Schnelle Indexierung und Suche, schlanker Speicherfußabdruck.
+- **Mistral KI-Anbindung (inkl. Vision)**: Automatische Extraktion strukturierter
+  Dokumentdaten (Art, Thema, Firma / Absender, Adressat, Auftrags- & Rechnungsreferenz,
+  Betrag, IBAN), Bildbeschreibung für Fotos ohne Text sowie Zusammenfassungen – auch
+  offline nutzbar über eine persistente Aufgabe-Queue.
+- **Stakeholder-Profile**: Automatisch gebündelte Übersicht je Firma oder Adressat mit
+  Gesamtbetrag, Kontonummern (IBAN mit 1-Klick-Kopie), Aufträgen, Rechnungen und
+  zugehörigen Dokumenten.
+- **Import aller Dateiformate**: Scans, Fotos, PDFs (inkl. nativer Textextraktion),
+  Textdateien sowie beliebige weitere Formate – unbekannte Formate werden sofort
+  getaggt und im Diagnose-**Format-Protokoll** zur einfachen Erweiterung erfasst.
+- **Diagnosefunktion**: Selbsttest, Format-Protokoll und protokollierte Fehleranalyse.
+- **Performance**: Schnelle FTS5-Indexierung und Facetten-Filterung, schlanker Speicherfußabdruck.
 
 ## Dokumentation
 
@@ -21,12 +27,14 @@ selbstbestimmter Ablage und ohne Cloud-Zwang.
 
 ## Status
 
-Version `0.5.0`: Eingebauter **Dokumenten-Betrachter** für Bilder (inkl. Zoom & paralleler
-OCR-Textansicht), PDFs und Text-/Markdown-Dateien, erweiterter **Diagnose-Modus** mit
-1-Klick-**Protokoll kopieren / speichern** (inkl. KI-Queue-Fehlern und bereinigten App-Logs),
-sichtbare OCR-Textvorschauen direkt auf den Dokumentkarten, reparierte **Mistral-KI-Anbindung**
-(`mistral-small-latest`, unterstützt String- und Reasoning-Antworten), automatische
-**Tesseract-OCR-Einrichtung** (`deu+eng`) sowie integrierte **Update-Funktion** über GitHub Releases.
+Version `0.6.0`: **Import aller Dateiformate** mit sofortigem Basis-Tagging und eigenem
+**Format-Protokoll** für unbekannte Formate im Diagnose-Tab, native **PDF-Textextraktion**,
+**Mistral KI Vision** für Fotos/Bilder ohne Text, strukturierte Dokumentdaten (Art, Thema,
+Firma, Adressat, Auftrags-/Rechnungsreferenz, Betrag, IBAN, Datum) inkl. **Facetten-Filterung**
+und manueller Bearbeitung im Detail-Inspektor sowie die neue Ansicht **„Stakeholder“** mit
+Finanz-, IBAN- und Referenzübersicht pro Firma oder Adressat. Weiterhin enthalten:
+eingebauter **Dokumenten-Betrachter**, 1-Klick-**Diagnoseprotokoll**, automatische
+**Tesseract-OCR-Einrichtung** (`deu+eng`) und integrierte **Update-Funktion** über GitHub Releases.
 Der Windows-Installer-Build (NSIS) läuft über den Workflow `windows-installer`
 (manuell oder automatisch bei Tags `v*` mit direktem Upload zum GitHub Release).
 

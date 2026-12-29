@@ -2,15 +2,20 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { formatAmountCents } from "./format";
 import type {
   AiStatus,
   AiTaskInfo,
   DiagnoseReport,
   DocumentInfo,
+  DocumentMetadataUpdate,
   DocumentPreview,
   OcrSetupProgress,
   OcrStatus,
+  StakeholderDocSummary,
+  StakeholderProfile,
   SyncResult,
+  UnsupportedFormatInfo,
   UpdateInfo,
   UpdateProgress,
 } from "./types";
@@ -133,22 +138,26 @@ function createMinimalDemoPdfBase64(): string {
 const demoTextMap = new Map<string, string>([
   [
     "Stromrechnung_Stadtwerke_2026.png",
-    "Stadtwerke Musterstadt GmbH\nJahresabrechnung Strom 2026\nKundennummer: 408219\nVerbrauch: 2.840 kWh\nGesamtbetrag: 984,20 EUR\nGuthaben: 42,60 EUR – wird bis zum 15.01.2027 auf Ihr Konto überwiesen.",
+    "Stadtwerke Musterstadt GmbH\nJahresabrechnung Strom 2026\nKundennummer: KD-408219\nRechnungsnummer: RE-2026-88412\nEmpfänger: Gideon Schmalzhaf\nVerbrauch: 2.840 kWh\nGesamtbetrag: 984,20 EUR\nIBAN: DE89 3704 0044 0532 0130 00\nGuthaben: 42,60 EUR – wird bis zum 15.01.2027 auf Ihr Konto überwiesen.",
   ],
   [
     "Mietvertrag_Hauptstrasse_14.txt",
-    "Wohnraummietvertrag\nZwischen Vermieter Dr. K. Lindner und Mieter G. Schmalzhaf.\nMietobjekt: Hauptstraße 14, 2. OG links, inkl. Kellerabteil und Stellplatz Nr. 4.\nKaltmiete: 920,00 EUR zzgl. 180,00 EUR Nebenkostenvorauszahlung.\nKündigungsfrist: gesetzlich (3 Monate).",
+    "Wohnraummietvertrag\nZwischen Vermieter Dr. K. Lindner Hausverwaltung und Mieter Gideon Schmalzhaf.\nVertragsnummer: MV-H14-2OG\nMietobjekt: Hauptstraße 14, 2. OG links, inkl. Kellerabteil und Stellplatz Nr. 4.\nGesamtmiete: 1.100,00 EUR (920,00 EUR Kaltmiete zzgl. 180,00 EUR Nebenkostenvorauszahlung).\nMietkonto IBAN: DE44 5001 0517 5407 3249 31\nKündigungsfrist: gesetzlich (3 Monate).",
   ],
   [
     "Garantie_Werkzeugkoffer_Bosch.jpg",
-    "Kassenbon Baumarkt Süd\nDatum: 14.11.2026\nArtikel: Bosch Professional Bohrhammer GBH 2-26\nPreis: 189,00 EUR inkl. MwSt.\nHerstellergarantie: 3 Jahre nach Online-Registrierung.",
+    "Kassenbon Baumarkt Süd\nDatum: 14.11.2026\nBeleg-Nr.: BON-2026-1114-0892\nArtikel: Bosch Professional Bohrhammer GBH 2-26\nAuftrags-/Seriennummer: BSH-88291-DE\nPreis: 189,00 EUR inkl. MwSt.\nHerstellergarantie: 3 Jahre nach Online-Registrierung.",
   ],
   ["Urlaubsfoto_Ostsee.jpg", ""],
-  ["Steuerbescheid_2025.pdf", ""],
+  [
+    "Steuerbescheid_2025.pdf",
+    "Finanzamt Musterstadt – Steuerbescheid 2025\nAdressat: Gideon Schmalzhaf\nSteuernummer: 112/458/90214\nBescheidnummer: EST-2025-90214\nFestgesetzte Einkommensteuer: 4.182,00 EUR\nErstattung: 318,40 EUR auf hinterlegtes Konto.\nFinanzkasse IBAN: DE12 7000 0000 0070 0015 00",
+  ],
   [
     "Notizen_Hausratversicherung.md",
-    "# Hausratversicherung – Checkliste 2026\n\n- Versicherungssumme auf 65.000 EUR angepasst\n- Fahrradklausel bis 2.500 EUR eingeschlossen\n- Vertragsnummer: HR-88412-DE\n- Ansprechpartnerin: Frau Bergmann, Tel. 030 / 555-0192",
+    "# Hausratversicherung – Checkliste 2026\n\n- Anbieter: Allianz Sachversicherung AG\n- Versicherungsnehmer: Gideon Schmalzhaf\n- Versicherungssumme auf 65.000 EUR angepasst\n- Fahrradklausel bis 2.500 EUR eingeschlossen\n- Vertragsnummer: HR-88412-DE\n- Ansprechpartnerin: Frau Bergmann, Tel. 030 / 555-0192",
   ],
+  ["Projektplan_Renovierung.docx", ""],
 ]);
 
 function withTextStats(
@@ -173,9 +182,20 @@ let demoDocs: DocumentInfo[] = [
     modified: 1798405200,
     kind: "bild",
     ocr_status: "erledigt",
-    tags: "Rechnung, Energie, Steuer 2026",
+    tags: "Rechnung, Energie, Strom, Stadtwerke, Steuer 2026",
     summary:
-      "Jahresabrechnung der Stadtwerke Musterstadt über 2.840 kWh Stromverbrauch mit einem Guthaben von 42,60 EUR.",
+      "Jahresabrechnung der Stadtwerke Musterstadt GmbH über 2.840 kWh Stromverbrauch (984,20 EUR) mit einem Guthaben von 42,60 EUR.",
+    doc_type: "Rechnung",
+    topic: "Strom & Energie",
+    sender_company: "Stadtwerke Musterstadt GmbH",
+    recipient: "Gideon Schmalzhaf",
+    order_ref: "KD-408219",
+    invoice_ref: "RE-2026-88412",
+    amount_display: "984,20 EUR",
+    amount_cents: 98420,
+    currency: "EUR",
+    iban: "DE89370400440532013000",
+    doc_date: "2026-12-18",
   }),
   withTextStats({
     name: "Mietvertrag_Hauptstrasse_14.txt",
@@ -183,9 +203,20 @@ let demoDocs: DocumentInfo[] = [
     modified: 1798124400,
     kind: "text",
     ocr_status: "erledigt",
-    tags: "Vertrag, Wohnung, Wichtig",
+    tags: "Vertrag, Wohnung, Miete, Wichtig",
     summary:
-      "Wohnraummietvertrag für Hauptstraße 14 inkl. Kellerabteil und Stellplatz bei 920 EUR Kaltmiete.",
+      "Wohnraummietvertrag für Hauptstraße 14 inkl. Kellerabteil und Stellplatz bei 1.100,00 EUR Gesamtmiete.",
+    doc_type: "Vertrag",
+    topic: "Wohnen & Miete",
+    sender_company: "Dr. K. Lindner Hausverwaltung",
+    recipient: "Gideon Schmalzhaf",
+    order_ref: "MV-H14-2OG",
+    invoice_ref: "",
+    amount_display: "1.100,00 EUR",
+    amount_cents: 110000,
+    currency: "EUR",
+    iban: "DE44500105175407324931",
+    doc_date: "2024-04-01",
   }),
   withTextStats({
     name: "Garantie_Werkzeugkoffer_Bosch.jpg",
@@ -193,9 +224,20 @@ let demoDocs: DocumentInfo[] = [
     modified: 1794657600,
     kind: "bild",
     ocr_status: "erledigt",
-    tags: "Garantie, Quittung, Werkzeug",
+    tags: "Quittung, Garantie, Werkzeug, Bosch",
     summary:
-      "Kaufbeleg über einen Bosch Professional Bohrhammer (189,00 EUR) mit 3 Jahren Herstellergarantie.",
+      "Kaufbeleg über einen Bosch Professional Bohrhammer (189,00 EUR) bei Baumarkt Süd mit 3 Jahren Herstellergarantie.",
+    doc_type: "Quittung",
+    topic: "Werkzeug & Garantie",
+    sender_company: "Bosch / Baumarkt Süd",
+    recipient: "Gideon Schmalzhaf",
+    order_ref: "BSH-88291-DE",
+    invoice_ref: "BON-2026-1114-0892",
+    amount_display: "189,00 EUR",
+    amount_cents: 18900,
+    currency: "EUR",
+    iban: "",
+    doc_date: "2026-11-14",
   }),
   withTextStats({
     name: "Urlaubsfoto_Ostsee.jpg",
@@ -203,17 +245,41 @@ let demoDocs: DocumentInfo[] = [
     modified: 1793100000,
     kind: "bild",
     ocr_status: "kein_text",
-    tags: "Privat, Foto",
-    summary: "",
+    tags: "Bild / Foto, Urlaub, Ostsee, Segelboot, Strand",
+    summary:
+      "Sonniges Urlaubsfoto von der Ostseeküste mit blauem Meer, hellem Sandstrand und einem weißen Segelboot am Horizont (per Mistral KI Vision beschrieben).",
+    doc_type: "Bild / Foto",
+    topic: "Urlaub & Reisen",
+    sender_company: "",
+    recipient: "",
+    order_ref: "",
+    invoice_ref: "",
+    amount_display: "",
+    amount_cents: null,
+    currency: "",
+    iban: "",
+    doc_date: "2026-08-19",
   }),
   withTextStats({
     name: "Steuerbescheid_2025.pdf",
     size: 412_880,
     modified: 1796901000,
     kind: "pdf",
-    ocr_status: "uebersprungen",
-    tags: "Finanzamt, Steuer",
-    summary: "",
+    ocr_status: "erledigt",
+    tags: "Bescheid, Finanzamt, Steuer, PDF",
+    summary:
+      "Einkommensteuerbescheid 2025 vom Finanzamt Musterstadt (Steuernummer 112/458/90214) mit einer Erstattung von 318,40 EUR.",
+    doc_type: "Bescheid",
+    topic: "Einkommensteuer",
+    sender_company: "Finanzamt Musterstadt",
+    recipient: "Gideon Schmalzhaf",
+    order_ref: "112/458/90214",
+    invoice_ref: "EST-2025-90214",
+    amount_display: "318,40 EUR",
+    amount_cents: 31840,
+    currency: "EUR",
+    iban: "DE12700000000070001500",
+    doc_date: "2026-05-12",
   }),
   withTextStats({
     name: "Notizen_Hausratversicherung.md",
@@ -221,17 +287,73 @@ let demoDocs: DocumentInfo[] = [
     modified: 1798310000,
     kind: "text",
     ocr_status: "erledigt",
-    tags: "Versicherung, Wohnung",
+    tags: "Notiz, Versicherung, Wohnung, Checkliste",
     summary:
-      "Aktualisierte Checkliste zur Hausratversicherung (65.000 EUR Summe inkl. Fahrradklausel).",
+      "Aktualisierte Checkliste zur Hausratversicherung bei der Allianz (65.000 EUR Summe inkl. Fahrradklausel).",
+    doc_type: "Notiz",
+    topic: "Versicherung",
+    sender_company: "Allianz Sachversicherung AG",
+    recipient: "Gideon Schmalzhaf",
+    order_ref: "HR-88412-DE",
+    invoice_ref: "",
+    amount_display: "",
+    amount_cents: null,
+    currency: "",
+    iban: "",
+    doc_date: "2026-10-05",
   }),
+  withTextStats({
+    name: "Projektplan_Renovierung.docx",
+    size: 48_920,
+    modified: 1798481000,
+    kind: "sonstiges",
+    ocr_status: "uebersprungen",
+    tags: "Unbekanntes Format, DOCX",
+    summary: "",
+    doc_type: "Unbekanntes Format",
+    topic: "",
+    sender_company: "",
+    recipient: "",
+    order_ref: "",
+    invoice_ref: "",
+    amount_display: "",
+    amount_cents: null,
+    currency: "",
+    iban: "",
+    doc_date: "",
+  }),
+];
+
+let demoUnsupportedFormats: UnsupportedFormatInfo[] = [
+  {
+    id: 1,
+    extension: "docx",
+    sample_file_name: "Projektplan_Renovierung.docx",
+    size: 48_920,
+    magic_hex: "50 4B 03 04 14 00 06 00 08 00 00 00 21 00 DF A4",
+    guessed_mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    count: 2,
+    first_seen_at: 1798480200,
+    last_seen_at: 1798481000,
+  },
+  {
+    id: 2,
+    extension: "heic",
+    sample_file_name: "Beleg_Handyfoto.heic",
+    size: 1_924_510,
+    magic_hex: "00 00 00 18 66 74 79 70 68 65 69 63 00 00 00 00",
+    guessed_mime: "image/heic",
+    count: 1,
+    first_seen_at: 1798484000,
+    last_seen_at: 1798484000,
+  },
 ];
 
 let demoAiTasks: AiTaskInfo[] = [
   {
     id: 14,
     document_name: "Garantie_Werkzeugkoffer_Bosch.jpg",
-    task: "summary",
+    task: "analyze",
     status: "fehlgeschlagen",
     retries: 3,
     error:
@@ -240,56 +362,47 @@ let demoAiTasks: AiTaskInfo[] = [
   },
   {
     id: 13,
-    document_name: "Garantie_Werkzeugkoffer_Bosch.jpg",
-    task: "tags",
-    status: "fehlgeschlagen",
-    retries: 3,
-    error:
-      "Mistral HTTP 401 (Nicht autorisiert): API-Schlüssel ungültig oder abgelaufen. Bitte in „Mistral KI“ prüfen.",
-    updated_at: 1798490340,
-  },
-  {
-    id: 12,
-    document_name: "Notizen_Hausratversicherung.md",
-    task: "tags",
+    document_name: "Projektplan_Renovierung.docx",
+    task: "analyze",
     status: "ausstehend",
     retries: 0,
     error: null,
     updated_at: 1798490200,
   },
   {
+    id: 12,
+    document_name: "Urlaubsfoto_Ostsee.jpg",
+    task: "analyze",
+    status: "erledigt",
+    retries: 0,
+    error: null,
+    updated_at: 1798489900,
+  },
+  {
     id: 11,
     document_name: "Stromrechnung_Stadtwerke_2026.png",
-    task: "summary",
+    task: "analyze",
     status: "erledigt",
     retries: 0,
     error: null,
     updated_at: 1798489800,
-  },
-  {
-    id: 10,
-    document_name: "Stromrechnung_Stadtwerke_2026.png",
-    task: "tags",
-    status: "erledigt",
-    retries: 0,
-    error: null,
-    updated_at: 1798489780,
   },
 ];
 
 let demoAi: AiStatus = {
   has_key: true,
   pending: 1,
-  done: 8,
-  failed: 2,
+  done: 9,
+  failed: 1,
 };
 
 const demoLogs: string[] = [
-  "[1798489750] INFO: LokDok v0.4.0 gestartet (windows / x86_64)",
-  "[1798489762] INFO: OCR abgeschlossen für Stromrechnung_Stadtwerke_2026.png (194 Zeichen erkannt)",
-  "[1798489795] WARN: OCR lieferte keinen lesbaren Text für Urlaubsfoto_Ostsee.jpg -> Status kein_text",
-  "[1798490340] ERROR: KI-Aufgabe #13 (tags) für Garantie_Werkzeugkoffer_Bosch.jpg fehlgeschlagen: Mistral HTTP 401 (Nicht autorisiert)",
-  "[1798490400] ERROR: KI-Aufgabe #14 (zusammenfassung) für Garantie_Werkzeugkoffer_Bosch.jpg fehlgeschlagen: Mistral HTTP 429 (Rate Limit)",
+  "[1798489750] INFO: LokDok v0.6.0 gestartet (windows / x86_64)",
+  "[1798489762] INFO: OCR abgeschlossen für Stromrechnung_Stadtwerke_2026.png (248 Zeichen erkannt)",
+  "[1798489795] WARN: OCR lieferte keinen lesbaren Text für Urlaubsfoto_Ostsee.jpg -> Status kein_text (Vision-Analyse eingereiht)",
+  "[1798489820] INFO: PDF-Textextraktion erfolgreich für Steuerbescheid_2025.pdf (241 Zeichen erkannt)",
+  "[1798489880] WARN: Unbekanntes Dateiformat .docx (Projektplan_Renovierung.docx) im Format-Protokoll vermerkt",
+  "[1798490400] ERROR: KI-Aufgabe #14 (analyze) für Garantie_Werkzeugkoffer_Bosch.jpg fehlgeschlagen: Mistral HTTP 429 (Rate Limit)",
 ];
 
 let demoAutoCheckUpdates = true;
@@ -297,10 +410,139 @@ let demoAutoInstallOcr = demoModeParam() === "ocr-manual" ? false : true;
 let demoOcrAvailable =
   demoModeParam() === "ocr" || demoModeParam() === "ocr-manual" ? false : true;
 
+function buildDemoStakeholders(): StakeholderProfile[] {
+  type Acc = {
+    id: string;
+    name: string;
+    roles: Set<string>;
+    docs: Map<string, StakeholderDocSummary>;
+    totalCents: number;
+    currency: string;
+    ibans: Set<string>;
+    orderRefs: Set<string>;
+    invoiceRefs: Set<string>;
+    docTypes: Set<string>;
+    topics: Set<string>;
+  };
+
+  const map = new Map<string, Acc>();
+
+  const attach = (entityName: string, role: string, doc: DocumentInfo) => {
+    const clean = entityName.trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    let acc = map.get(key);
+    if (!acc) {
+      acc = {
+        id: key,
+        name: clean,
+        roles: new Set(),
+        docs: new Map(),
+        totalCents: 0,
+        currency: "",
+        ibans: new Set(),
+        orderRefs: new Set(),
+        invoiceRefs: new Set(),
+        docTypes: new Set(),
+        topics: new Set(),
+      };
+      map.set(key, acc);
+    }
+    acc.roles.add(role);
+    if (!acc.docs.has(doc.name)) {
+      acc.docs.set(doc.name, {
+        name: doc.name,
+        doc_type: doc.doc_type,
+        topic: doc.topic,
+        doc_date: doc.doc_date,
+        amount_display: doc.amount_display,
+        order_ref: doc.order_ref,
+        invoice_ref: doc.invoice_ref,
+        summary: doc.summary,
+      });
+      if (typeof doc.amount_cents === "number" && Number.isFinite(doc.amount_cents)) {
+        acc.totalCents += doc.amount_cents;
+        if (!acc.currency && doc.currency) {
+          acc.currency = doc.currency;
+        }
+      }
+      if (doc.iban.trim()) acc.ibans.add(doc.iban.trim());
+      if (doc.order_ref.trim()) acc.orderRefs.add(doc.order_ref.trim());
+      if (doc.invoice_ref.trim()) acc.invoiceRefs.add(doc.invoice_ref.trim());
+      if (doc.doc_type.trim()) acc.docTypes.add(doc.doc_type.trim());
+      if (doc.topic.trim()) acc.topics.add(doc.topic.trim());
+    }
+  };
+
+  for (const doc of demoDocs) {
+    if (doc.sender_company) attach(doc.sender_company, "Absender / Firma", doc);
+    if (doc.recipient) attach(doc.recipient, "Adressat", doc);
+  }
+
+  return [...map.values()]
+    .map((acc) => {
+      const documents = [...acc.docs.values()];
+      const docTypes = [...acc.docTypes];
+      const topics = [...acc.topics];
+      const parts: string[] = [
+        `${documents.length} ${documents.length === 1 ? "erfasstes Dokument" : "erfasste Dokumente"}`,
+      ];
+      if (docTypes.length) parts.push(`Arten: ${docTypes.join(", ")}`);
+      if (topics.length) parts.push(`Themen: ${topics.join(", ")}`);
+      if (acc.totalCents > 0) {
+        parts.push(`Gesamtbetrag: ${formatAmountCents(acc.totalCents, acc.currency || "EUR")}`);
+      }
+      return {
+        id: acc.id,
+        name: acc.name,
+        roles: [...acc.roles],
+        document_count: documents.length,
+        total_amount_cents: acc.totalCents,
+        currency: acc.currency || "EUR",
+        ibans: [...acc.ibans],
+        order_refs: [...acc.orderRefs],
+        invoice_refs: [...acc.invoiceRefs],
+        doc_types: docTypes,
+        topics,
+        summary: `${parts.join(" · ")}.`,
+        documents,
+      };
+    })
+    .sort((a, b) =>
+      b.document_count !== a.document_count
+        ? b.document_count - a.document_count
+        : a.name.localeCompare(b.name, "de")
+    );
+}
+
+function formatDemoUnsupportedFormatsProtocol(
+  entries: UnsupportedFormatInfo[],
+  appVersion = "0.6.0",
+  os = "windows / x86_64"
+): string {
+  const lines: string[] = [
+    "=== Gideon's LokDok – Format-Protokoll (unbekannte Dateiformate) ===",
+    `App-Version: v${appVersion}`,
+    `System:      ${os}`,
+    "Hinweis: Enthält ausschließlich technische Format-Metadaten (keine Dokumentinhalte, keine API-Schlüssel).",
+    "",
+  ];
+  if (!entries.length) {
+    lines.push("Keine unbekannten Dateiformate erfasst.");
+  } else {
+    for (const item of entries) {
+      lines.push(
+        `- .${item.extension} (${item.count}x) | Beispiel: ${item.sample_file_name} | Größe: ${item.size} B | MIME: ${item.guessed_mime} | Magic: ${item.magic_hex}`
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
 function buildDemoDiagnoseReport(): DiagnoseReport {
   return {
     timestamp: String(Math.floor(Date.now() / 1000)),
-    app_version: "0.4.0",
+    app_version: "0.6.0",
     os: "windows / x86_64",
     ai_model: "mistral-small-latest",
     checks: [
@@ -336,9 +578,20 @@ function buildDemoDiagnoseReport(): DiagnoseReport {
           ? "tesseract 5.5.6 (LokDok-integriert, deu+eng)"
           : "Tesseract OCR noch nicht eingerichtet",
       },
+      {
+        name: "Dateiformate",
+        ok: demoUnsupportedFormats.length === 0,
+        detail:
+          demoUnsupportedFormats.length === 0
+            ? "Alle importierten Formate werden nativ unterstützt."
+            : `${demoUnsupportedFormats.length} unbekannte(s) Dateiformat(e) erkannt: ${demoUnsupportedFormats
+                .map((u) => `.${u.extension}`)
+                .join(", ")}`,
+      },
     ],
     ai_queue_tasks: demoAiTasks.map((t) => ({ ...t })),
     recent_logs: [...demoLogs],
+    unsupported_formats: demoUnsupportedFormats.map((u) => ({ ...u })),
   };
 }
 
@@ -362,6 +615,14 @@ function formatDemoProtocolText(rep: DiagnoseReport): string {
             }`
         )
       : ["(keine Aufgaben)"]),
+    "",
+    "=== Unbekannte Dateiformate (Format-Protokoll) ===",
+    ...(rep.unsupported_formats.length
+      ? rep.unsupported_formats.map(
+          (u) =>
+            `- .${u.extension} (${u.count}x) | Beispiel: ${u.sample_file_name} | Größe: ${u.size} B | MIME: ${u.guessed_mime} | Magic: ${u.magic_hex}`
+        )
+      : ["(keine unbekannten Dateiformate)"]),
     "",
     "--- Anwendungsprotokoll (letzte Einträge, bereinigt) ---",
     ...(rep.recent_logs.length ? rep.recent_logs : ["(keine Einträge)"]),
@@ -408,6 +669,10 @@ export const api = {
           name: "Unterstützte Dokumente",
           extensions: ["png", "jpg", "jpeg", "tif", "tiff", "bmp", "pdf", "txt", "md"],
         },
+        {
+          name: "Alle Dateien (inkl. unbekannte Formate)",
+          extensions: ["*"],
+        },
       ],
     });
     if (Array.isArray(selected)) return selected;
@@ -418,19 +683,57 @@ export const api = {
   async importFile(source: string): Promise<DocumentInfo> {
     if (isDemoMode()) {
       const name = source.split(/[\\/]/).pop() || "Import.txt";
-      const sampleText = "Neu importiertes Beispieldokument für die Vorschau.";
+      const ext = (name.includes(".") ? name.split(".").pop() : "")?.toLowerCase() ?? "";
+      const isKnownText = ext === "txt" || ext === "md";
+      const isKnownImage = ["png", "jpg", "jpeg", "tif", "tiff", "bmp"].includes(ext);
+      const isPdf = ext === "pdf";
+      const kind = isKnownImage
+        ? "bild"
+        : isPdf
+        ? "pdf"
+        : isKnownText
+        ? "text"
+        : "sonstiges";
+      const sampleText = isKnownText
+        ? "Neu importiertes Beispieldokument für die Vorschau."
+        : "";
       demoTextMap.set(name, sampleText);
       const created: DocumentInfo = withTextStats({
         name,
         size: 4_820,
         modified: Math.floor(Date.now() / 1000),
-        kind: "text",
-        ocr_status: "erledigt",
-        tags: "",
+        kind,
+        ocr_status: isKnownText ? "erledigt" : "uebersprungen",
+        tags:
+          kind === "sonstiges"
+            ? `Unbekanntes Format${ext ? `, ${ext.toUpperCase()}` : ""}`
+            : kind === "bild"
+            ? "Bild"
+            : kind === "pdf"
+            ? "PDF"
+            : "Text",
         summary: "",
+        doc_type:
+          kind === "sonstiges"
+            ? "Unbekanntes Format"
+            : kind === "bild"
+            ? "Bild / Foto"
+            : kind === "pdf"
+            ? "PDF-Dokument"
+            : "Textdokument",
+        topic: "",
+        sender_company: "",
+        recipient: "",
+        order_ref: "",
+        invoice_ref: "",
+        amount_display: "",
+        amount_cents: null,
+        currency: "",
+        iban: "",
+        doc_date: "",
       });
       demoDocs = [created, ...demoDocs.filter((d) => d.name !== name)];
-      demoAi = { ...demoAi, pending: demoAi.pending + 2 };
+      demoAi = { ...demoAi, pending: demoAi.pending + 1 };
       return created;
     }
     return invoke<DocumentInfo>("import_file", { source });
@@ -458,6 +761,13 @@ export const api = {
           d.name.toLowerCase().includes(q) ||
           d.tags.toLowerCase().includes(q) ||
           d.summary.toLowerCase().includes(q) ||
+          d.doc_type.toLowerCase().includes(q) ||
+          d.topic.toLowerCase().includes(q) ||
+          d.sender_company.toLowerCase().includes(q) ||
+          d.recipient.toLowerCase().includes(q) ||
+          d.order_ref.toLowerCase().includes(q) ||
+          d.invoice_ref.toLowerCase().includes(q) ||
+          d.iban.toLowerCase().includes(q) ||
           text.includes(q)
         );
       });
@@ -509,7 +819,7 @@ export const api = {
             : name === "Garantie_Werkzeugkoffer_Bosch.jpg"
             ? createDemoScanSvg(
                 "Kassenbon Baumarkt Süd",
-                "Beleg-Nr. 2026-1114-0892 · 14.11.2026",
+                "Beleg-Nr. BON-2026-1114-0892 · 14.11.2026",
                 [
                   "Artikel: Bosch Professional Bohrhammer GBH 2-26",
                   "Menge: 1 Stk.",
@@ -523,13 +833,13 @@ export const api = {
               )
             : createDemoScanSvg(
                 "Stadtwerke Musterstadt GmbH",
-                "Jahresabrechnung Strom 2026 · Kundennummer 408219",
+                "Jahresabrechnung Strom 2026 · Kundennummer KD-408219",
                 [
+                  "Rechnungsnummer: RE-2026-88412",
                   "Abrechnungszeitraum: 01.01.2026 – 31.12.2026",
-                  "Zählernummer: 1EMH001284920",
                   "Stromverbrauch gesamt: 2.840 kWh",
                   "Gesamtbetrag (brutto): 984,20 EUR",
-                  "Geleistete Abschläge: 1.026,80 EUR",
+                  "IBAN: DE89 3704 0044 0532 0130 00",
                   "----------------------------------------------",
                   "Ihr Guthaben: 42,60 EUR",
                   "Überweisung erfolgt bis zum 15.01.2027 auf Ihr Konto.",
@@ -551,7 +861,9 @@ export const api = {
       return {
         name: doc.name,
         kind: doc.kind,
-        mime_type: "application/octet-stream",
+        mime_type: name.endsWith(".docx")
+          ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          : "application/octet-stream",
         size: doc.size,
         text_content: null,
         data_base64: null,
@@ -584,6 +896,72 @@ export const api = {
       return updated;
     }
     return invoke<DocumentInfo>("update_document_tags", { name, tags });
+  },
+
+  async updateDocumentMetadata(
+    name: string,
+    metadata: DocumentMetadataUpdate
+  ): Promise<DocumentInfo> {
+    if (isDemoMode()) {
+      const idx = demoDocs.findIndex((d) => d.name === name);
+      if (idx === -1) throw new Error("Dokument nicht gefunden.");
+      const updated: DocumentInfo = {
+        ...demoDocs[idx],
+        doc_type: metadata.doc_type.trim(),
+        topic: metadata.topic.trim(),
+        sender_company: metadata.sender_company.trim(),
+        recipient: metadata.recipient.trim(),
+        order_ref: metadata.order_ref.trim(),
+        invoice_ref: metadata.invoice_ref.trim(),
+        amount_display: metadata.amount_display.trim(),
+        amount_cents: metadata.amount_cents,
+        currency: metadata.currency.trim(),
+        iban: metadata.iban.replace(/\s+/g, "").toUpperCase(),
+        doc_date: metadata.doc_date.trim(),
+      };
+      demoDocs = demoDocs.map((d, i) => (i === idx ? updated : d));
+      return updated;
+    }
+    return invoke<DocumentInfo>("update_document_metadata", { name, metadata });
+  },
+
+  async listStakeholders(): Promise<StakeholderProfile[]> {
+    if (isDemoMode()) return demoAblageDir ? buildDemoStakeholders() : [];
+    return invoke<StakeholderProfile[]>("list_stakeholders");
+  },
+
+  async reanalyzeAllDocuments(): Promise<number> {
+    if (isDemoMode()) {
+      const count = demoDocs.length;
+      demoAi = { ...demoAi, pending: demoAi.pending + count };
+      const now = Math.floor(Date.now() / 1000);
+      demoAiTasks = [
+        ...demoDocs.map((d, idx) => ({
+          id: 100 + idx,
+          document_name: d.name,
+          task: "analyze",
+          status: "ausstehend",
+          retries: 0,
+          error: null,
+          updated_at: now,
+        })),
+        ...demoAiTasks,
+      ].slice(0, 20);
+      return count;
+    }
+    return invoke<number>("reanalyze_all_documents");
+  },
+
+  async getUnsupportedFormats(): Promise<UnsupportedFormatInfo[]> {
+    if (isDemoMode()) return demoUnsupportedFormats.map((u) => ({ ...u }));
+    return invoke<UnsupportedFormatInfo[]>("get_unsupported_formats");
+  },
+
+  async getUnsupportedFormatsProtocol(): Promise<string> {
+    if (isDemoMode()) {
+      return formatDemoUnsupportedFormatsProtocol(demoUnsupportedFormats);
+    }
+    return invoke<string>("get_unsupported_formats_protocol");
   },
 
   async removeDocumentFromIndex(name: string): Promise<void> {
@@ -694,11 +1072,11 @@ export const api = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (isDemoMode()) return "0.5.0";
+    if (isDemoMode()) return "0.6.0";
     try {
       return await invoke<string>("get_app_version");
     } catch {
-      return "0.5.0";
+      return "0.6.0";
     }
   },
 
@@ -826,33 +1204,33 @@ export const api = {
       const simulateAvailable = demoModeParam() === "update";
       return simulateAvailable
         ? {
-            current_version: "0.4.0",
-            latest_version: "0.5.0",
+            current_version: "0.6.0",
+            latest_version: "0.7.0",
             update_available: true,
-            release_title: "Gideon's LokDok v0.5.0 – PDF-Textextraktion & Vorschau",
+            release_title: "Gideon's LokDok v0.7.0 – Vorschau",
             release_notes:
-              "## Neu in v0.5.0\n- Volltextextraktion für digitale PDFs\n- Direkte Bildvorschau im Detail-Inspektor\n- Verbesserte Suchtreffer-Hervorhebung",
+              "## Neu in v0.7.0\n- Weitere Format-Parser\n- Verbesserte Export-Funktionen",
             release_url:
-              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/tag/v0.5.0",
-            installer_name: "LokDok_0.5.0_x64-setup.exe",
+              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/tag/v0.7.0",
+            installer_name: "LokDok_0.7.0_x64-setup.exe",
             installer_url:
-              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/download/v0.5.0/LokDok_0.5.0_x64-setup.exe",
+              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/download/v0.7.0/LokDok_0.7.0_x64-setup.exe",
             installer_size: 5_480_200,
-            published_at: "2026-12-28T22:00:00Z",
+            published_at: "2026-12-29T18:00:00Z",
           }
         : {
-            current_version: "0.4.0",
-            latest_version: "0.4.0",
+            current_version: "0.6.0",
+            latest_version: "0.6.0",
             update_available: false,
-            release_title: "Gideon's LokDok v0.4.0 – Automatisches Tesseract OCR",
+            release_title: "Gideon's LokDok v0.6.0 – Stakeholder, Vision & Format-Protokoll",
             release_notes: "Du verwendest bereits die neueste Version.",
             release_url:
-              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/tag/v0.4.0",
-            installer_name: "LokDok_0.4.0_x64-setup.exe",
+              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/tag/v0.6.0",
+            installer_name: "LokDok_0.6.0_x64-setup.exe",
             installer_url:
-              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/download/v0.4.0/LokDok_0.4.0_x64-setup.exe",
+              "https://github.com/gschmalzhaf-cell/Gideon-s-LokDok/releases/download/v0.6.0/LokDok_0.6.0_x64-setup.exe",
             installer_size: 5_320_000,
-            published_at: "2026-12-28T22:00:00Z",
+            published_at: "2026-12-29T13:00:00Z",
           };
     }
     return invoke<UpdateInfo>("check_for_update");

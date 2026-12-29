@@ -307,8 +307,264 @@ pub fn extract_text_with_runtime(
             Err(e) => (String::new(), format!("fehler: {e}")),
         },
         "bild" => ocr_image(path, runtime),
+        "pdf" => extract_pdf_text(path),
         _ => (String::new(), "uebersprungen".to_string()),
     }
+}
+
+fn extract_pdf_text(path: &Path) -> (String, String) {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    let doc = match lopdf::Document::load(path) {
+        Ok(d) => d,
+        Err(e) => {
+            let msg = format!("fehler: PDF-Textextraktion fehlgeschlagen ({e})");
+            crate::logging::append_global(
+                "ERROR",
+                &format!("PDF-Textextraktion fehlgeschlagen für {file_name}: {e}"),
+            );
+            return (String::new(), msg);
+        }
+    };
+
+    let pages = doc.get_pages();
+    if pages.is_empty() {
+        crate::logging::append_global(
+            "WARN",
+            &format!("PDF ohne Seiten / Text: {file_name} (kein eingebetteter Text)"),
+        );
+        return (String::new(), "kein_text".to_string());
+    }
+
+    let mut page_texts = Vec::new();
+    let mut any_page_ok = false;
+    let mut last_err: Option<String> = None;
+
+    for &page_num in pages.keys() {
+        match doc.extract_text(&[page_num]) {
+            Ok(raw) => {
+                any_page_ok = true;
+                let cleaned = raw.replace('\u{000c}', "").trim().to_string();
+                if !cleaned.is_empty() {
+                    page_texts.push(cleaned);
+                }
+            }
+            Err(e) => {
+                last_err = Some(e.to_string());
+                crate::logging::append_global(
+                    "WARN",
+                    &format!("PDF-Textextraktion Seite {page_num} für {file_name}: {e}"),
+                );
+            }
+        }
+    }
+
+    let combined = page_texts.join("\n\n").trim().to_string();
+    if !combined.is_empty() {
+        return (combined, "erledigt".to_string());
+    }
+
+    if !any_page_ok {
+        if let Some(err) = last_err {
+            let msg = format!("fehler: PDF-Textextraktion fehlgeschlagen ({err})");
+            crate::logging::append_global(
+                "ERROR",
+                &format!("PDF-Textextraktion fehlgeschlagen für {file_name}: {err}"),
+            );
+            return (String::new(), msg);
+        }
+    }
+
+    crate::logging::append_global(
+        "WARN",
+        &format!(
+            "PDF ohne eingebetteten Text: {file_name} (z. B. gescanntes PDF – kein Text extrahierbar)"
+        ),
+    );
+    (String::new(), "kein_text".to_string())
+}
+
+pub fn inspect_magic_header(path: &Path) -> (String, String) {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return (String::new(), "application/octet-stream (nicht lesbar)".to_string()),
+    };
+    let mut buf = [0u8; 64];
+    let n = match file.read(&mut buf) {
+        Ok(n) => n,
+        Err(_) => return (String::new(), "application/octet-stream (nicht lesbar)".to_string()),
+    };
+    let bytes = &buf[..n];
+    let magic_hex = bytes
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if bytes.is_empty() {
+        return (magic_hex, "application/octet-stream (leere Datei)".to_string());
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    let guessed = guess_mime_from_header(bytes, ext.as_deref());
+    (magic_hex, guessed)
+}
+
+fn guess_mime_from_header(bytes: &[u8], ext: Option<&str>) -> String {
+    // ZIP / OpenXML / OpenDocument containers
+    if bytes.len() >= 4
+        && (&bytes[..4] == b"PK\x03\x04"
+            || &bytes[..4] == b"PK\x05\x06"
+            || &bytes[..4] == b"PK\x07\x08")
+    {
+        return match ext {
+            Some("docx") => {
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document (ZIP/DOCX)"
+                    .to_string()
+            }
+            Some("xlsx") => {
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet (ZIP/XLSX)"
+                    .to_string()
+            }
+            Some("pptx") => {
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation (ZIP/PPTX)"
+                    .to_string()
+            }
+            Some("odt") => "application/vnd.oasis.opendocument.text (ZIP/ODT)".to_string(),
+            Some("ods") => "application/vnd.oasis.opendocument.spreadsheet (ZIP/ODS)".to_string(),
+            Some("odp") => "application/vnd.oasis.opendocument.presentation (ZIP/ODP)".to_string(),
+            Some("epub") => "application/epub+zip (ZIP/EPUB)".to_string(),
+            _ => "application/zip (ZIP / Office .docx/.xlsx/.odt)".to_string(),
+        };
+    }
+
+    // Legacy MS Office / Outlook OLE2 Compound File
+    if bytes.len() >= 4 && bytes[..4] == [0xD0, 0xCF, 0x11, 0xE0] {
+        return match ext {
+            Some("msg") => "application/vnd.ms-outlook (OLE2/MSG)".to_string(),
+            Some("doc") => "application/msword (OLE2/DOC)".to_string(),
+            Some("xls") => "application/vnd.ms-excel (OLE2/XLS)".to_string(),
+            Some("ppt") => "application/vnd.ms-powerpoint (OLE2/PPT)".to_string(),
+            _ => "application/x-ole-storage (Legacy MS Office / MSG)".to_string(),
+        };
+    }
+
+    // ISO Base Media (HEIC / HEIF / AVIF / MP4 / MOV)
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return match &bytes[8..12] {
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" => {
+                "image/heic (HEIC/HEIF)".to_string()
+            }
+            b"avif" | b"avis" => "image/avif (AVIF)".to_string(),
+            b"qt  " => "video/quicktime (MOV)".to_string(),
+            b"M4A " => "audio/mp4 (M4A)".to_string(),
+            _ => "video/mp4 (ISO-BMFF/MP4)".to_string(),
+        };
+    }
+
+    // RIFF containers (WebP, WAV, AVI)
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" {
+        return match &bytes[8..12] {
+            b"WEBP" => "image/webp (WebP)".to_string(),
+            b"WAVE" => "audio/wav (WAV)".to_string(),
+            b"AVI " => "video/x-msvideo (AVI)".to_string(),
+            _ => "application/octet-stream (RIFF-Container)".to_string(),
+        };
+    }
+
+    if bytes.starts_with(b"%PDF-") {
+        return "application/pdf (PDF)".to_string();
+    }
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return "image/png (PNG)".to_string();
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+        return "image/jpeg (JPEG)".to_string();
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif (GIF)".to_string();
+    }
+    if bytes.len() >= 4
+        && (bytes[..4] == [0x49, 0x49, 0x2A, 0x00] || bytes[..4] == [0x4D, 0x4D, 0x00, 0x2A])
+    {
+        return "image/tiff (TIFF)".to_string();
+    }
+    if bytes.starts_with(b"BM") {
+        return "image/bmp (BMP)".to_string();
+    }
+    if bytes.starts_with(b"{\\rtf") {
+        return "application/rtf (RTF)".to_string();
+    }
+    if bytes.len() >= 2 && bytes[..2] == [0x1F, 0x8B] {
+        return "application/gzip (GZIP)".to_string();
+    }
+    if bytes.len() >= 6 && bytes[..6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
+        return "application/x-7z-compressed (7-Zip)".to_string();
+    }
+    if bytes.len() >= 6 && bytes[..6] == [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07] {
+        return "application/vnd.rar (RAR)".to_string();
+    }
+    if bytes.starts_with(b"SQLite format 3\0") {
+        return "application/vnd.sqlite3 (SQLite)".to_string();
+    }
+    if bytes.starts_with(b"MZ") {
+        return "application/vnd.microsoft.portable-executable (Windows EXE/DLL)".to_string();
+    }
+    if bytes.starts_with(b"\x7FELF") {
+        return "application/x-elf (ELF-Binärdatei)".to_string();
+    }
+
+    // Text-based header inspection (strip optional UTF-8 BOM)
+    let text_bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(as_str) = std::str::from_utf8(text_bytes) {
+        let trimmed = as_str.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("from:")
+            || lower.starts_with("mime-version:")
+            || lower.starts_with("return-path:")
+            || lower.starts_with("delivered-to:")
+            || lower.starts_with("received:")
+            || lower.starts_with("subject:")
+            || ext == Some("eml")
+        {
+            return "message/rfc822 (E-Mail / EML)".to_string();
+        }
+        if lower.starts_with("begin:vcard") {
+            return "text/vcard (vCard)".to_string();
+        }
+        if lower.starts_with("begin:vcalendar") {
+            return "text/calendar (iCalendar / ICS)".to_string();
+        }
+        if lower.starts_with("<svg") {
+            return "image/svg+xml (SVG)".to_string();
+        }
+        if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
+            return "text/html (HTML)".to_string();
+        }
+        if lower.starts_with("<?xml") {
+            return "application/xml (XML)".to_string();
+        }
+        if (trimmed.starts_with('{') || trimmed.starts_with('[')) && ext == Some("json") {
+            return "application/json (JSON)".to_string();
+        }
+        if ext == Some("csv") {
+            return "text/csv (CSV)".to_string();
+        }
+        if text_bytes
+            .iter()
+            .all(|&b| b == b'\n' || b == b'\r' || b == b'\t' || b >= 0x20)
+        {
+            return "text/plain (Textbasiert)".to_string();
+        }
+    }
+
+    "application/octet-stream (Unbekanntes Binärformat)".to_string()
 }
 
 pub fn classify_ocr_output(stdout: &[u8]) -> (String, String) {
@@ -771,5 +1027,97 @@ mod tests {
         let (text, status) = classify_ocr_output("  Rechnung Nr. 42\nSumme: 99 €\x0c\n".as_bytes());
         assert_eq!(text, "Rechnung Nr. 42\nSumme: 99 €");
         assert_eq!(status, "erledigt");
+    }
+
+    #[test]
+    fn extracts_embedded_text_from_pdf() {
+        let dir = std::env::temp_dir().join(format!("lokdok-ocr-pdf-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let pdf_path = dir.join("rechnung.pdf");
+        let bytes = crate::pdf::export_text_pdfa(
+            "Rechnung",
+            "Stadtwerke Musterstadt GmbH\nRechnung Nr. RE-2026-0042\nBetrag: 984,20 EUR",
+        )
+        .unwrap();
+        fs::write(&pdf_path, bytes).unwrap();
+
+        let runtime = OcrRuntime {
+            binary: None,
+            source: "missing".to_string(),
+            tessdata_dir: None,
+            version: String::new(),
+        };
+        let (text, status) = extract_text_with_runtime(&pdf_path, "pdf", &runtime);
+        assert_eq!(status, "erledigt", "Extracted text was: {text:?}");
+        assert!(
+            text.contains("Stadtwerke") || text.contains("RE-2026-0042") || text.contains("984"),
+            "Unexpected extracted PDF text: {text:?}"
+        );
+
+        // PDF with no embedded text (empty page) -> kein_text
+        let empty_pdf_path = dir.join("scan_leer.pdf");
+        let empty_bytes = crate::pdf::export_text_pdfa("Leer", "").unwrap();
+        fs::write(&empty_pdf_path, empty_bytes).unwrap();
+        let (empty_text, empty_status) = extract_text_with_runtime(&empty_pdf_path, "pdf", &runtime);
+        assert!(empty_text.is_empty());
+        assert_eq!(empty_status, "kein_text");
+
+        // Corrupted PDF -> fehler: PDF-Textextraktion fehlgeschlagen (...)
+        let bad_pdf_path = dir.join("kaputt.pdf");
+        fs::write(&bad_pdf_path, b"NOT A REAL PDF FILE").unwrap();
+        let (bad_text, bad_status) = extract_text_with_runtime(&bad_pdf_path, "pdf", &runtime);
+        assert!(bad_text.is_empty());
+        assert!(
+            bad_status.starts_with("fehler: PDF-Textextraktion fehlgeschlagen"),
+            "Unexpected status: {bad_status}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspects_magic_headers_for_common_unsupported_formats() {
+        let dir = std::env::temp_dir().join(format!("lokdok-magic-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let docx = dir.join("brief.docx");
+        fs::write(&docx, b"PK\x03\x04\x14\x00\x06\x00dummy").unwrap();
+        let (hex, mime) = inspect_magic_header(&docx);
+        assert!(hex.starts_with("50 4B 03 04"));
+        assert!(mime.contains("DOCX") || mime.contains("wordprocessingml"));
+
+        let heic = dir.join("iphone.heic");
+        fs::write(&heic, b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00").unwrap();
+        let (hex, mime) = inspect_magic_header(&heic);
+        assert!(hex.contains("66 74 79 70"));
+        assert!(mime.contains("image/heic"));
+
+        let webp = dir.join("bild.webp");
+        fs::write(&webp, b"RIFF\x24\x00\x00\x00WEBPVP8 ").unwrap();
+        let (hex, mime) = inspect_magic_header(&webp);
+        assert!(hex.starts_with("52 49 46 46"));
+        assert!(mime.contains("image/webp"));
+
+        let msg = dir.join("mail.msg");
+        fs::write(&msg, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\x00\x00").unwrap();
+        let (hex, mime) = inspect_magic_header(&msg);
+        assert!(hex.starts_with("D0 CF 11 E0"));
+        assert!(mime.contains("ms-outlook") || mime.contains("OLE2"));
+
+        let eml = dir.join("nachricht.eml");
+        fs::write(&eml, b"From: kunde@example.de\r\nSubject: Angebot\r\n").unwrap();
+        let (_hex, mime) = inspect_magic_header(&eml);
+        assert!(mime.contains("message/rfc822"));
+
+        let bin = dir.join("spezial.xyz");
+        fs::write(&bin, [0x99, 0xAA, 0xBB, 0xCC, 0x00, 0xFF]).unwrap();
+        let (hex, mime) = inspect_magic_header(&bin);
+        assert_eq!(hex, "99 AA BB CC 00 FF");
+        assert!(mime.contains("application/octet-stream"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
