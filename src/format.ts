@@ -75,6 +75,77 @@ export function parseTags(raw: string): string[] {
   return out;
 }
 
+const currencyNumberFormatter = new Intl.NumberFormat("de-DE", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+export function formatAmountCents(cents: number, currency = "EUR"): string {
+  if (!Number.isFinite(cents)) return "";
+  const formatted = currencyNumberFormatter.format(cents / 100);
+  const curr = currency.trim() || "EUR";
+  return `${formatted} ${curr}`;
+}
+
+export function parseAmountInput(raw: string): {
+  amount_display: string;
+  amount_cents: number | null;
+  currency: string;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { amount_display: "", amount_cents: null, currency: "" };
+  }
+  let currency = "EUR";
+  if (/\bUSD\b|\$/i.test(trimmed)) currency = "USD";
+  else if (/\bCHF\b/i.test(trimmed)) currency = "CHF";
+  else if (/\bGBP\b|£/i.test(trimmed)) currency = "GBP";
+  else if (/\bEUR\b|€/i.test(trimmed)) currency = "EUR";
+
+  const match = trimmed.match(/-?\d[\d.,\s]*/);
+  if (!match) {
+    return { amount_display: trimmed, amount_cents: null, currency: "" };
+  }
+  const numRaw = match[0].replace(/\s+/g, "");
+  let normalized = numRaw;
+  if (numRaw.includes(",") && numRaw.includes(".")) {
+    // Assume German format 1.234,56 if comma comes last
+    if (numRaw.lastIndexOf(",") > numRaw.lastIndexOf(".")) {
+      normalized = numRaw.replace(/\./g, "").replace(",", ".");
+    } else {
+      normalized = numRaw.replace(/,/g, "");
+    }
+  } else if (numRaw.includes(",")) {
+    normalized = numRaw.replace(",", ".");
+  }
+  const value = Number.parseFloat(normalized);
+  if (!Number.isFinite(value)) {
+    return { amount_display: trimmed, amount_cents: null, currency: "" };
+  }
+  const cents = Math.round(value * 100);
+  return {
+    amount_display: formatAmountCents(cents, currency),
+    amount_cents: cents,
+    currency,
+  };
+}
+
+export function formatDocDate(iso: string | null | undefined): string {
+  const trimmed = (iso || "").trim();
+  if (!trimmed) return "";
+  const m = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) {
+    return `${m[3]}.${m[2]}.${m[1]}`;
+  }
+  return trimmed;
+}
+
+export function formatIban(iban: string): string {
+  const clean = iban.replace(/\s+/g, "").toUpperCase();
+  if (!clean) return "";
+  return clean.replace(/(.{4})(?=.)/g, "$1 ");
+}
+
 export function kindLabel(kind: string): string {
   switch (kind) {
     case "bild":
@@ -83,6 +154,8 @@ export function kindLabel(kind: string): string {
       return "Textdatei";
     case "pdf":
       return "PDF";
+    case "sonstiges":
+      return "Sonstiges";
     default:
       return "Datei";
   }
@@ -104,17 +177,18 @@ export function ocrStatusMeta(status: string, textLen?: number): OcrMeta {
   }
   if (status === "kein_text") {
     return {
-      label: "Kein Text im Bild",
+      label: "Kein Text erkannt",
       tone: "warn",
       detail:
-        "Tesseract OCR hat das Bild geprüft, aber keinen lesbaren Text erkannt (z. B. reines Foto oder Grafik).",
+        "Im Dokument wurde kein direkt lesbarer Text gefunden (z. B. reines Foto, Grafik oder gescanntes PDF). Mistral KI Vision kann Bilder trotzdem beschreiben und taggen.",
     };
   }
   if (status === "uebersprungen") {
     return {
       label: "Kein OCR",
       tone: "muted",
-      detail: "Für dieses Dateiformat wird aktuell kein automatisches OCR durchgeführt.",
+      detail:
+        "Für dieses Dateiformat wird aktuell kein automatisches OCR durchgeführt. Die Datei wurde trotzdem importiert, getaggt und im Format-Protokoll vermerkt.",
     };
   }
   if (status.startsWith("fehler:")) {
@@ -129,6 +203,8 @@ export function ocrStatusMeta(status: string, textLen?: number): OcrMeta {
 
 export function aiTaskLabel(task: string): string {
   switch (task) {
+    case "analyze":
+      return "KI-Analyse";
     case "tags":
       return "Tags";
     case "summary":
@@ -165,7 +241,7 @@ export function logLineLevel(line: string): "error" | "warn" | "info" {
   if (/\b(ERROR|FEHLER)\b|fehlgeschlagen|HTTP [45]\d\d/i.test(line)) {
     return "error";
   }
-  if (/\b(WARN|WARNUNG|HINWEIS)\b|kein_text/i.test(line)) {
+  if (/\b(WARN|WARNUNG|HINWEIS)\b|kein_text|unbekanntes format/i.test(line)) {
     return "warn";
   }
   return "info";
@@ -173,7 +249,7 @@ export function logLineLevel(line: string): "error" | "warn" | "info" {
 
 export type DiagnosticHint = {
   text: string;
-  action?: "choose-folder" | "open-ai" | "setup-ocr";
+  action?: "choose-folder" | "open-ai" | "setup-ocr" | "copy-formats";
   actionLabel?: string;
 };
 
@@ -188,7 +264,7 @@ export function diagnosticHint(check: CheckEntry): DiagnosticHint | null {
   }
   if (check.name.includes("Mistral")) {
     return {
-      text: "Optional für automatische Tags und Zusammenfassungen. Alle lokalen Funktionen laufen auch ohne Schlüssel.",
+      text: "Optional für automatische strukturierte Felder, Bild-Beschreibungen (Vision) und Stakeholder-Profile. Alle lokalen Funktionen laufen auch ohne Schlüssel.",
       action: "open-ai",
       actionLabel: "KI einrichten",
     };
@@ -205,6 +281,13 @@ export function diagnosticHint(check: CheckEntry): DiagnosticHint | null {
       text: "Tesseract OCR (inkl. Sprachpakete Deutsch & Englisch) kann direkt in LokDok automatisch heruntergeladen und eingerichtet werden – ohne manuelle PATH-Konfiguration.",
       action: "setup-ocr",
       actionLabel: "Tesseract OCR jetzt einrichten",
+    };
+  }
+  if (check.name.includes("Dateiformat")) {
+    return {
+      text: "Es wurden Dateien mit noch nicht nativ unterstütztem Format importiert. Kopiere unten das Format-Protokoll, damit Unterstützung für diese Formate ergänzt werden kann.",
+      action: "copy-formats",
+      actionLabel: "Format-Protokoll kopieren",
     };
   }
   return null;

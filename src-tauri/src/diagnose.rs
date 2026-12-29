@@ -25,6 +25,7 @@ pub struct DiagnoseReport {
     pub checks: Vec<CheckEntry>,
     pub ai_queue_tasks: Vec<db::AiTaskInfo>,
     pub recent_logs: Vec<String>,
+    pub unsupported_formats: Vec<db::UnsupportedFormatInfo>,
 }
 
 fn timestamp() -> String {
@@ -36,6 +37,17 @@ fn timestamp() -> String {
 
 fn os_label() -> String {
     format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn format_extension_label(ext: &str) -> String {
+    let trimmed = ext.trim();
+    if trimmed.is_empty() {
+        "(ohne Endung)".to_string()
+    } else if trimmed.starts_with('.') || trimmed.starts_with('(') {
+        trimmed.to_string()
+    } else {
+        format!(".{}", trimmed.to_ascii_lowercase())
+    }
 }
 
 pub fn check_writable_dir(dir: &Path) -> CheckEntry {
@@ -127,6 +139,30 @@ pub fn check_tesseract_status(app: Option<&tauri::AppHandle>) -> CheckEntry {
     }
 }
 
+pub fn check_file_formats(entries: &[db::UnsupportedFormatInfo]) -> CheckEntry {
+    if entries.is_empty() {
+        CheckEntry {
+            name: "Dateiformate".to_string(),
+            ok: true,
+            detail: "Alle importierten Dateiformate werden unterstützt".to_string(),
+        }
+    } else {
+        let exts: Vec<String> = entries
+            .iter()
+            .map(|e| format_extension_label(&e.extension))
+            .collect();
+        CheckEntry {
+            name: "Dateiformate".to_string(),
+            ok: false,
+            detail: format!(
+                "{} unbekannte(s) Dateiformat(e) erkannt: {}",
+                entries.len(),
+                exts.join(", ")
+            ),
+        }
+    }
+}
+
 pub fn run_checks(
     app: Option<&tauri::AppHandle>,
     ablage_dir: &str,
@@ -147,11 +183,13 @@ pub fn run_checks(
     }
     let (db_check, conn) = check_database(db_file);
     checks.push(db_check);
-    let ai_queue_tasks = if let Some(conn) = conn {
+    let (ai_queue_tasks, unsupported_formats) = if let Some(conn) = conn {
         checks.push(check_index_consistency(&conn));
-        db::recent_ai_tasks(&conn, RECENT_AI_TASK_LIMIT).unwrap_or_default()
+        let tasks = db::recent_ai_tasks(&conn, RECENT_AI_TASK_LIMIT).unwrap_or_default();
+        let formats = db::list_unsupported_formats(&conn).unwrap_or_default();
+        (tasks, formats)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     checks.push(CheckEntry {
         name: "Mistral API-Schlüssel".to_string(),
@@ -179,6 +217,7 @@ pub fn run_checks(
         detail: queue_detail,
     });
     checks.push(check_tesseract_status(app));
+    checks.push(check_file_formats(&unsupported_formats));
 
     let recent_logs = app
         .map(|handle| logging::read_recent(handle, RECENT_LOG_LINES))
@@ -192,6 +231,7 @@ pub fn run_checks(
         checks,
         ai_queue_tasks,
         recent_logs,
+        unsupported_formats,
     }
 }
 
@@ -211,6 +251,60 @@ pub fn run(app: &tauri::AppHandle) -> Result<DiagnoseReport, String> {
     ))
 }
 
+fn append_unsupported_format_lines(lines: &mut Vec<String>, entries: &[db::UnsupportedFormatInfo]) {
+    if entries.is_empty() {
+        lines.push("(Keine unbekannten Dateiformate erfasst)".to_string());
+    } else {
+        for entry in entries {
+            let ext_label = format_extension_label(&entry.extension);
+            let magic = if entry.magic_hex.trim().is_empty() {
+                "(leer)"
+            } else {
+                entry.magic_hex.trim()
+            };
+            let mime = if entry.guessed_mime.trim().is_empty() {
+                "unbekannt"
+            } else {
+                entry.guessed_mime.trim()
+            };
+            lines.push(format!(
+                "- Endung: {ext_label} | Anzahl: {} | Beispieldatei: {} | Größe: {} Bytes | Vermuteter Typ: {mime} | Magic-Header (Hex): {magic}",
+                entry.count, entry.sample_file_name, entry.size
+            ));
+        }
+    }
+}
+
+pub fn format_unsupported_formats_protocol(
+    entries: &[db::UnsupportedFormatInfo],
+    app_version: &str,
+    os: &str,
+) -> String {
+    let mut lines = Vec::new();
+    lines.push("=== Gideon's LokDok – Format-Protokoll (Unbekannte Dateiformate) ===".to_string());
+    lines.push(format!("App-Version: {app_version}"));
+    lines.push(format!("Betriebssystem: {os}"));
+    lines.push(format!("Erfasste unbekannte Formate: {}", entries.len()));
+    lines.push(
+        "Hinweis: Enthält ausschließlich technische Datei-Metadaten (keine Dokumentinhalte, IBANs oder API-Schlüssel)."
+            .to_string(),
+    );
+    lines.push(String::new());
+    append_unsupported_format_lines(&mut lines, entries);
+    logging::redact_secrets(&lines.join("\n"))
+}
+
+pub fn get_unsupported_formats_protocol(app: &tauri::AppHandle) -> Result<String, String> {
+    let db_file = db::db_path(app)?;
+    let conn = db::open(&db_file)?;
+    let entries = db::list_unsupported_formats(&conn)?;
+    Ok(format_unsupported_formats_protocol(
+        &entries,
+        env!("CARGO_PKG_VERSION"),
+        &os_label(),
+    ))
+}
+
 pub fn format_protocol_text(report: &DiagnoseReport) -> String {
     let mut lines = Vec::new();
     lines.push("=== Gideon's LokDok – Diagnoseprotokoll ===".to_string());
@@ -225,6 +319,10 @@ pub fn format_protocol_text(report: &DiagnoseReport) -> String {
         let marker = if check.ok { "OK" } else { "FEHLER" };
         lines.push(format!("[{marker}] {}: {}", check.name, check.detail));
     }
+    lines.push(String::new());
+
+    lines.push("=== Unbekannte Dateiformate (Format-Protokoll) ===".to_string());
+    append_unsupported_format_lines(&mut lines, &report.unsupported_formats);
     lines.push(String::new());
 
     lines.push("--- KI-Warteschlange (letzte Aufgaben) ---".to_string());
@@ -299,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn enriched_report_and_protocol_text_include_errors_and_redact_secrets() {
+    fn enriched_report_and_protocol_text_include_errors_formats_and_redact_secrets() {
         let dir =
             std::env::temp_dir().join(format!("lokdok-diag-proto-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -319,6 +417,34 @@ mod tests {
         )
         .unwrap();
 
+        // Initially no unsupported formats -> Dateiformate check is OK
+        let report_clean = run_checks(
+            None,
+            &dir.to_string_lossy(),
+            &db_file,
+            true,
+            2,
+            0,
+        );
+        let fmt_ok = report_clean
+            .checks
+            .iter()
+            .find(|c| c.name == "Dateiformate")
+            .unwrap();
+        assert!(fmt_ok.ok);
+        assert!(report_clean.unsupported_formats.is_empty());
+
+        // Record an unsupported format (.docx)
+        db::record_unsupported_format(
+            &conn,
+            "docx",
+            "Vertrag_Entwurf.docx",
+            48120,
+            "50 4B 03 04 14 00 06 00",
+            "application/zip (Office/OOXML)",
+        )
+        .unwrap();
+
         let mut report = run_checks(
             None,
             &dir.to_string_lossy(),
@@ -335,18 +461,45 @@ mod tests {
         assert_eq!(report.ai_model, ai::MODEL);
         assert!(!report.os.is_empty());
         assert_eq!(report.ai_queue_tasks.len(), 2);
+        assert_eq!(report.unsupported_formats.len(), 1);
 
         let queue_check = report.checks.iter().find(|c| c.name == "KI-Queue").unwrap();
         assert!(!queue_check.ok);
         assert!(queue_check.detail.contains("401"));
 
+        let fmt_check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "Dateiformate")
+            .unwrap();
+        assert!(!fmt_check.ok);
+        assert!(fmt_check.detail.contains("1 unbekannte(s) Dateiformat(e) erkannt"));
+        assert!(fmt_check.detail.contains(".docx"));
+
         let text = format_protocol_text(&report);
         assert!(text.contains("Gideon's LokDok – Diagnoseprotokoll"));
         assert!(text.contains("KI-Modell: mistral-small-latest"));
+        assert!(text.contains("=== Unbekannte Dateiformate (Format-Protokoll) ==="));
+        assert!(text.contains("Vertrag_Entwurf.docx"));
+        assert!(text.contains("50 4B 03 04 14 00 06 00"));
         assert!(text.contains("rechnung.txt"));
         assert!(text.contains("401 Unauthorized"));
         assert!(!text.contains("supersecret_key_xyz"));
         assert!(text.contains("[REDACTED]"));
+
+        let fmt_proto = format_unsupported_formats_protocol(
+            &report.unsupported_formats,
+            "0.6.0",
+            "windows (x86_64)",
+        );
+        assert!(fmt_proto.contains("Format-Protokoll"));
+        assert!(fmt_proto.contains("App-Version: 0.6.0"));
+        assert!(fmt_proto.contains("Endung: .docx"));
+        assert!(fmt_proto.contains("Beispieldatei: Vertrag_Entwurf.docx"));
+        assert!(fmt_proto.contains("48120 Bytes"));
+        assert!(fmt_proto.contains("50 4B 03 04 14 00 06 00"));
+        assert!(fmt_proto.contains("application/zip (Office/OOXML)"));
+        assert!(fmt_proto.contains("Anzahl: 1"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -382,6 +382,92 @@ export function TerminalIcon(props: IconProps) {
   );
 }
 
+export function UsersIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="9" cy="8.5" r="3.2" />
+      <path d="M3 19.5c0-3 2.7-5 6-5s6 2 6 5" />
+      <circle cx="17" cy="9.5" r="2.5" />
+      <path d="M16.5 14.5c2.6.2 4.5 1.9 4.5 5" />
+    </Svg>
+  );
+}
+
+export function BuildingIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M4 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16" />
+      <path d="M16 11h2a2 2 0 0 1 2 2v8" />
+      <path d="M2 21h20" />
+      <path d="M8 7h2M12 7h0M8 11h2M12 11h0M8 15h2M12 15h0" />
+    </Svg>
+  );
+}
+
+export function UserIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="8" r="3.8" />
+      <path d="M4.5 20c0-3.6 3.4-6 7.5-6s7.5 2.4 7.5 6" />
+    </Svg>
+  );
+}
+
+export function EditIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+    </Svg>
+  );
+}
+
+export function FilterIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3 5h18l-7 8.2V19l-4-2v-3.8L3 5Z" />
+    </Svg>
+  );
+}
+
+export function CreditCardIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.5" y="5" width="19" height="14" rx="2" />
+      <path d="M2.5 10h19" />
+      <path d="M6.5 15h4" />
+    </Svg>
+  );
+}
+
+export function HashIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18" />
+    </Svg>
+  );
+}
+
+export function CalendarIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="3" y="4.5" width="18" height="16.5" rx="2" />
+      <path d="M16 2.5v4M8 2.5v4M3 9.5h18" />
+    </Svg>
+  );
+}
+
+export function FileQuestionIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z" />
+      <path d="M14 3v5h5" />
+      <path d="M10.2 12.2a2 2 0 0 1 3.7 1c0 1.2-1.8 1.4-1.8 2.4" />
+      <circle cx="12.1" cy="18.2" r="0.6" fill="currentColor" stroke="none" />
+    </Svg>
+  );
+}
+
 export function DocumentKindIcon({
   kind,
   size = 18,
@@ -394,6 +480,8 @@ export function DocumentKindIcon({
       return <FileTextIcon size={size} class={className} />;
     case "pdf":
       return <FilePdfIcon size={size} class={className} />;
+    case "sonstiges":
+      return <FileQuestionIcon size={size} class={className} />;
     default:
       return <FileGenericIcon size={size} class={className} />;
   }

@@ -44,6 +44,47 @@ fn search_documents(app: tauri::AppHandle, query: String) -> Result<Vec<db::Docu
 }
 
 #[tauri::command]
+fn list_stakeholders(app: tauri::AppHandle) -> Result<Vec<db::StakeholderProfile>, String> {
+    let conn = db::open(&db::db_path(&app)?)?;
+    db::list_stakeholders(&conn)
+}
+
+#[tauri::command]
+fn update_document_metadata(
+    app: tauri::AppHandle,
+    name: String,
+    metadata: db::DocumentMetadataUpdate,
+) -> Result<db::DocumentInfo, String> {
+    let path = storage::document_path(&app, &name)?;
+    let path_str = path.to_string_lossy().to_string();
+    let conn = db::open(&db::db_path(&app)?)?;
+    db::update_metadata(&conn, &path_str, &metadata)
+}
+
+#[tauri::command]
+fn reanalyze_all_documents(app: tauri::AppHandle) -> Result<usize, String> {
+    let conn = db::open(&db::db_path(&app)?)?;
+    let count = db::enqueue_reanalyze_all(&conn)?;
+    logging::append(
+        &app,
+        "INFO",
+        &format!("Alle Dokumente zur KI-Analyse neu eingereiht: {count}"),
+    );
+    Ok(count)
+}
+
+#[tauri::command]
+fn get_unsupported_formats(app: tauri::AppHandle) -> Result<Vec<db::UnsupportedFormatInfo>, String> {
+    let conn = db::open(&db::db_path(&app)?)?;
+    db::list_unsupported_formats(&conn)
+}
+
+#[tauri::command]
+fn get_unsupported_formats_protocol(app: tauri::AppHandle) -> Result<String, String> {
+    diagnose::get_unsupported_formats_protocol(&app)
+}
+
+#[tauri::command]
 fn get_ai_status(app: tauri::AppHandle) -> Result<db::AiStatus, String> {
     let key = storage::get_mistral_api_key(&app)?;
     let conn = db::open(&db::db_path(&app)?)?;
@@ -62,45 +103,135 @@ fn get_ai_queue_tasks(app: tauri::AppHandle) -> Result<Vec<db::AiTaskInfo>, Stri
     db::recent_ai_tasks(&conn, 30)
 }
 
-#[tauri::command]
-fn process_ai_queue(app: tauri::AppHandle) -> Result<String, String> {
-    logging::append(&app, "INFO", "KI-Queue Verarbeitung gestartet");
-    let key = storage::get_mistral_api_key(&app)?.filter(|k| !k.is_empty());
-    let conn = db::open(&db::db_path(&app)?)?;
-    let Some(key) = key else {
-        return Ok("Kein Mistral-API-Schlüssel hinterlegt.".to_string());
-    };
-    let tasks = db::pending_tasks(&conn)?;
-    if tasks.is_empty() {
-        return Ok("Keine ausstehenden KI-Aufgaben.".to_string());
-    }
-    let mut done = 0;
-    let mut failed = 0;
-    for task in tasks {
-        db::mark_running(&conn, task.id)?;
-        match ai::generate(&key, &task.task, &task.payload) {
-            Ok(result) => {
-                db::finish_success(&conn, task.id, &task.document_path, &task.task, &result)?;
-                done += 1;
+fn execute_analyze_task(
+    app: &tauri::AppHandle,
+    conn: &rusqlite::Connection,
+    api_key: &str,
+    task: &db::AiTask,
+) -> Result<String, String> {
+    let path = Path::new(&task.document_path);
+    let doc_info = db::get_document_by_path(conn, &task.document_path).ok();
+    let file_name = doc_info
+        .as_ref()
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| {
+            path.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| task.document_path.clone())
+        });
+    let kind = doc_info
+        .as_ref()
+        .map(|d| d.kind.clone())
+        .unwrap_or_else(|| ocr::kind_of(path).to_string());
+
+    if kind == "bild" && path.is_file() {
+        let mime = viewer::mime_type_for_path(path);
+        let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+        if file_size > ai::MAX_VISION_IMAGE_BYTES as u64 {
+            logging::append(
+                app,
+                "INFO",
+                &format!(
+                    "Mistral Vision für '{}' übersprungen ({file_size} Bytes > {} Bytes Limit) – Fallback auf Textanalyse.",
+                    file_name,
+                    ai::MAX_VISION_IMAGE_BYTES
+                ),
+            );
+            return ai::analyze_document(api_key, &file_name, &kind, &task.payload);
+        }
+        if !ai::is_vision_supported_mime(mime) {
+            logging::append(
+                app,
+                "INFO",
+                &format!(
+                    "Mistral Vision für '{}' übersprungen (Format '{mime}' nicht direkt unterstützt) – Fallback auf Textanalyse.",
+                    file_name
+                ),
+            );
+            return ai::analyze_document(api_key, &file_name, &kind, &task.payload);
+        }
+        match fs::read(path) {
+            Ok(bytes) => {
+                return ai::analyze_image(api_key, &file_name, mime, &bytes, &task.payload);
             }
             Err(e) => {
-                let doc_name = Path::new(&task.document_path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| task.document_path.clone());
                 logging::append(
-                    &app,
-                    "ERROR",
-                    &format!("KI-Aufgabe '{}' für {} fehlgeschlagen: {e}", task.task, doc_name),
+                    app,
+                    "WARN",
+                    &format!(
+                        "Bilddatei '{}' für Mistral Vision nicht lesbar ({e}) – Fallback auf Textanalyse.",
+                        file_name
+                    ),
                 );
-                db::finish_failure(&conn, task.id, &e)?;
-                failed += 1;
             }
         }
     }
-    let message = format!("Queue abgearbeitet: {done} erledigt, {failed} fehlgeschlagen.");
-    logging::append(&app, "INFO", &message);
-    Ok(message)
+
+    ai::analyze_document(api_key, &file_name, &kind, &task.payload)
+}
+
+#[tauri::command]
+async fn process_ai_queue(app: tauri::AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        logging::append(&app, "INFO", "KI-Queue Verarbeitung gestartet");
+        let key = storage::get_mistral_api_key(&app)?.filter(|k| !k.is_empty());
+        let conn = db::open(&db::db_path(&app)?)?;
+        let Some(key) = key else {
+            return Ok("Kein Mistral-API-Schlüssel hinterlegt.".to_string());
+        };
+        let tasks = db::pending_tasks(&conn)?;
+        if tasks.is_empty() {
+            return Ok("Keine ausstehenden KI-Aufgaben.".to_string());
+        }
+        let mut done = 0;
+        let mut failed = 0;
+        for task in tasks {
+            db::mark_running(&conn, task.id)?;
+            let doc_name = Path::new(&task.document_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| task.document_path.clone());
+            let ai_result = if task.task == "analyze" {
+                execute_analyze_task(&app, &conn, &key, &task)
+            } else {
+                ai::generate(&key, &task.task, &task.payload)
+            };
+            match ai_result {
+                Ok(result) => {
+                    match db::finish_success(&conn, task.id, &task.document_path, &task.task, &result)
+                    {
+                        Ok(()) => done += 1,
+                        Err(e) => {
+                            logging::append(
+                                &app,
+                                "ERROR",
+                                &format!(
+                                    "KI-Ergebnis '{}' für {} konnte nicht gespeichert werden: {e}",
+                                    task.task, doc_name
+                                ),
+                            );
+                            let _ = db::finish_failure(&conn, task.id, &e);
+                            failed += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    logging::append(
+                        &app,
+                        "ERROR",
+                        &format!("KI-Aufgabe '{}' für {} fehlgeschlagen: {e}", task.task, doc_name),
+                    );
+                    db::finish_failure(&conn, task.id, &e)?;
+                    failed += 1;
+                }
+            }
+        }
+        let message = format!("Queue abgearbeitet: {done} erledigt, {failed} fehlgeschlagen.");
+        logging::append(&app, "INFO", &message);
+        Ok(message)
+    })
+    .await
+    .map_err(|e| format!("KI-Queue Verarbeitung abgebrochen: {e}"))?
 }
 
 #[tauri::command]
@@ -290,7 +421,7 @@ async fn reprocess_failed_ocr(app: tauri::AppHandle) -> Result<usize, String> {
             if let Ok(info) = db::index_file(&conn, p) {
                 if info.ocr_status == "erledigt" {
                     if let Ok(text) = db::text_of(&conn, &path_str) {
-                        let _ = db::enqueue_ai_tasks(&conn, &path_str, &text);
+                        let _ = db::enqueue_analysis_task(&conn, &path_str, &info.kind, &text);
                     }
                     updated += 1;
                 }
@@ -326,6 +457,11 @@ pub fn run() {
             import_file,
             list_documents,
             search_documents,
+            list_stakeholders,
+            update_document_metadata,
+            reanalyze_all_documents,
+            get_unsupported_formats,
+            get_unsupported_formats_protocol,
             get_ai_status,
             get_ai_queue_tasks,
             process_ai_queue,

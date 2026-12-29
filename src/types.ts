@@ -8,6 +8,72 @@ export type DocumentInfo = {
   summary: string;
   text_len: number;
   text_preview: string;
+  doc_type: string;
+  topic: string;
+  sender_company: string;
+  recipient: string;
+  order_ref: string;
+  invoice_ref: string;
+  amount_display: string;
+  amount_cents: number | null;
+  currency: string;
+  iban: string;
+  doc_date: string;
+};
+
+export type DocumentMetadataUpdate = {
+  doc_type: string;
+  topic: string;
+  sender_company: string;
+  recipient: string;
+  order_ref: string;
+  invoice_ref: string;
+  amount_display: string;
+  amount_cents: number | null;
+  currency: string;
+  iban: string;
+  doc_date: string;
+  tags?: string | null;
+  summary?: string | null;
+};
+
+export type UnsupportedFormatInfo = {
+  id: number;
+  extension: string;
+  sample_file_name: string;
+  size: number;
+  magic_hex: string;
+  guessed_mime: string;
+  count: number;
+  first_seen_at: number;
+  last_seen_at: number;
+};
+
+export type StakeholderDocSummary = {
+  name: string;
+  doc_type: string;
+  topic: string;
+  doc_date: string;
+  amount_display: string;
+  order_ref: string;
+  invoice_ref: string;
+  summary: string;
+};
+
+export type StakeholderProfile = {
+  id: string;
+  name: string;
+  roles: string[];
+  document_count: number;
+  total_amount_cents: number;
+  currency: string;
+  ibans: string[];
+  order_refs: string[];
+  invoice_refs: string[];
+  doc_types: string[];
+  topics: string[];
+  summary: string;
+  documents: StakeholderDocSummary[];
 };
 
 export type DocumentPreview = {
@@ -53,6 +119,7 @@ export type DiagnoseReport = {
   checks: CheckEntry[];
   ai_queue_tasks: AiTaskInfo[];
   recent_logs: string[];
+  unsupported_formats: UnsupportedFormatInfo[];
 };
 
 export type SyncResult = {
@@ -98,8 +165,13 @@ export type OcrSetupProgress = {
   percent: number | null;
 };
 
-export type NavTab = "documents" | "ai" | "diagnostics" | "settings";
-export type KindFilter = "alle" | "bild" | "text" | "pdf";
+export type NavTab =
+  | "documents"
+  | "stakeholders"
+  | "ai"
+  | "diagnostics"
+  | "settings";
+export type KindFilter = "alle" | "bild" | "text" | "pdf" | "sonstiges";
 export type SortOption = "name" | "modified_desc" | "size_desc";
 
 export type ToastTone = "success" | "info" | "error";

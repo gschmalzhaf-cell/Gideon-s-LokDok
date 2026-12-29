@@ -106,6 +106,47 @@ pub fn ablage_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(PathBuf::from(dir))
 }
 
+fn record_if_unsupported(
+    conn: &rusqlite::Connection,
+    path: &Path,
+    app: Option<&tauri::AppHandle>,
+) {
+    if crate::ocr::kind_of(path) != "sonstiges" {
+        return;
+    }
+    let (magic_hex, guessed_mime) = crate::ocr::inspect_magic_header(path);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let _ = crate::db::record_unsupported_format(
+        conn,
+        ext,
+        &file_name,
+        size,
+        &magic_hex,
+        &guessed_mime,
+    );
+    let ext_label = if ext.is_empty() {
+        "(ohne Endung)".to_string()
+    } else {
+        format!(".{}", ext.to_ascii_lowercase())
+    };
+    let msg = format!(
+        "Unbekanntes Dateiformat erfasst: {file_name} (Endung: {ext_label}, Größe: {size} B, Magic: {magic_hex}, Vermutet: {guessed_mime})"
+    );
+    if let Some(app_handle) = app {
+        crate::logging::append(app_handle, "WARN", &msg);
+    } else {
+        crate::logging::append_global("WARN", &msg);
+    }
+}
+
 pub fn import_file(
     app: &tauri::AppHandle,
     source: &str,
@@ -128,11 +169,11 @@ pub fn import_file(
     fs::copy(src, &dest).map_err(|e| e.to_string())?;
     crate::logging::append(app, "INFO", &format!("Import: {}", dest.display()));
     let conn = crate::db::open(&crate::db::db_path(app)?)?;
+    record_if_unsupported(&conn, &dest, Some(app));
     let info = crate::db::index_file(&conn, &dest)?;
     let path_str = dest.to_string_lossy().to_string();
-    if let Ok(text) = crate::db::text_of(&conn, &path_str) {
-        let _ = crate::db::enqueue_ai_tasks(&conn, &path_str, &text);
-    }
+    let text = crate::db::text_of(&conn, &path_str).unwrap_or_default();
+    let _ = crate::db::enqueue_analysis_task(&conn, &path_str, &info.kind, &text);
     Ok(info)
 }
 
@@ -156,7 +197,7 @@ pub fn document_path(app: &tauri::AppHandle, name: &str) -> Result<PathBuf, Stri
     Ok(dir.join(name))
 }
 
-fn is_supported_file(path: &Path) -> bool {
+fn is_indexable_file(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
@@ -164,8 +205,20 @@ fn is_supported_file(path: &Path) -> bool {
         if name.starts_with('.') {
             return false;
         }
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "thumbs.db"
+                | "desktop.ini"
+                | "lokdok.db"
+                | "lokdok.db-wal"
+                | "lokdok.db-shm"
+                | "lokdok.db-journal"
+        ) {
+            return false;
+        }
     }
-    crate::ocr::kind_of(path) != "sonstiges"
+    true
 }
 
 pub fn sync_dir(conn: &rusqlite::Connection, dir: &Path) -> Result<SyncResult, String> {
@@ -183,7 +236,7 @@ pub fn sync_dir(conn: &rusqlite::Connection, dir: &Path) -> Result<SyncResult, S
             continue;
         };
         let path = entry.path();
-        if !is_supported_file(&path) {
+        if !is_indexable_file(&path) {
             continue;
         }
         let path_str = path.to_string_lossy().to_string();
@@ -198,11 +251,11 @@ pub fn sync_dir(conn: &rusqlite::Connection, dir: &Path) -> Result<SyncResult, S
                 continue;
             }
         }
+        record_if_unsupported(conn, &path, None);
         match crate::db::index_file(conn, &path) {
-            Ok(_) => {
-                if let Ok(text) = crate::db::text_of(conn, &path_str) {
-                    let _ = crate::db::enqueue_ai_tasks(conn, &path_str, &text);
-                }
+            Ok(info) => {
+                let text = crate::db::text_of(conn, &path_str).unwrap_or_default();
+                let _ = crate::db::enqueue_analysis_task(conn, &path_str, &info.kind, &text);
                 added += 1;
             }
             Err(_) => {
@@ -238,25 +291,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sync_indexes_new_supported_files_only() {
-        let dir = std::env::temp_dir().join(format!("lokdok-sync-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+    fn sync_indexes_all_non_hidden_files_and_records_unsupported_formats() {
+        let root = std::env::temp_dir().join(format!("lokdok-sync-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ablage = root.join("ablage");
+        fs::create_dir_all(&ablage).unwrap();
 
-        fs::write(dir.join("rechnung.txt"), "Stromrechnung 2026").unwrap();
-        fs::write(dir.join(".hidden.txt"), "versteckt").unwrap();
-        fs::write(dir.join("ignorieren.xyz"), "unbekannt").unwrap();
+        fs::write(ablage.join("rechnung.txt"), "Stromrechnung 2026").unwrap();
+        fs::write(ablage.join(".hidden.txt"), "versteckt").unwrap();
+        fs::write(ablage.join("brief.docx"), b"PK\x03\x04\x14\x00\x06\x00dummy").unwrap();
+        fs::write(ablage.join("unbekannt.xyz"), [0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
 
-        let conn = crate::db::open(&dir.join("index.db")).unwrap();
-        let first = sync_dir(&conn, &dir).unwrap();
-        assert_eq!(first.added, 1);
+        let conn = crate::db::open(&root.join("index.db")).unwrap();
+        let first = sync_dir(&conn, &ablage).unwrap();
+        assert_eq!(first.added, 3);
         assert_eq!(first.skipped, 0);
         assert_eq!(first.failed, 0);
 
-        let second = sync_dir(&conn, &dir).unwrap();
-        assert_eq!(second.added, 0);
-        assert_eq!(second.skipped, 1);
+        // Every indexed file gets baseline tags and an "analyze" AI task
+        let docs = crate::db::list(&conn).unwrap();
+        assert_eq!(docs.len(), 3);
+        let docx_doc = docs.iter().find(|d| d.name == "brief.docx").unwrap();
+        assert_eq!(docx_doc.kind, "sonstiges");
+        assert_eq!(docx_doc.doc_type, "Unbekanntes Format");
+        assert_eq!(docx_doc.tags, "Unbekanntes Format, DOCX");
 
-        let _ = fs::remove_dir_all(&dir);
+        let pending = crate::db::pending_tasks(&conn).unwrap();
+        assert_eq!(pending.len(), 3);
+        assert!(pending.iter().all(|t| t.task == "analyze"));
+
+        // Unsupported formats are logged in unsupported_formats table with magic header
+        let unsupported = crate::db::list_unsupported_formats(&conn).unwrap();
+        assert_eq!(unsupported.len(), 2);
+        let docx_proto = unsupported.iter().find(|u| u.extension == ".docx").unwrap();
+        assert_eq!(docx_proto.count, 1);
+        assert!(docx_proto.magic_hex.starts_with("50 4B 03 04"));
+        assert!(docx_proto.guessed_mime.contains("DOCX"));
+
+        let xyz_proto = unsupported.iter().find(|u| u.extension == ".xyz").unwrap();
+        assert_eq!(xyz_proto.magic_hex, "DE AD BE EF");
+
+        // Second sync skips already-indexed files and does not double-record
+        let second = sync_dir(&conn, &ablage).unwrap();
+        assert_eq!(second.added, 0);
+        assert_eq!(second.skipped, 3);
+        let unsupported_after = crate::db::list_unsupported_formats(&conn).unwrap();
+        assert_eq!(
+            unsupported_after
+                .iter()
+                .find(|u| u.extension == ".docx")
+                .unwrap()
+                .count,
+            1
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
