@@ -307,56 +307,771 @@ pub fn extract_text_with_runtime(
             Err(e) => (String::new(), format!("fehler: {e}")),
         },
         "bild" => ocr_image(path, runtime),
-        "pdf" => extract_pdf_text(path),
+        "pdf" => extract_pdf_text(path, runtime),
         _ => (String::new(), "uebersprungen".to_string()),
     }
 }
 
-fn extract_pdf_text(path: &Path) -> (String, String) {
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lokdok-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const MAX_PDF_OCR_PAGES: usize = 25;
+
+fn filter_names(dict: &lopdf::Dictionary) -> Vec<String> {
+    match dict.get(b"Filter") {
+        Ok(lopdf::Object::Name(n)) => vec![String::from_utf8_lossy(n).to_string()],
+        Ok(lopdf::Object::Array(arr)) => arr
+            .iter()
+            .filter_map(|o| match o {
+                lopdf::Object::Name(n) => Some(String::from_utf8_lossy(n).to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn dict_u32(dict: &lopdf::Dictionary, key: &[u8]) -> Option<u32> {
+    match dict.get(key) {
+        Ok(lopdf::Object::Integer(i)) if *i > 0 => u32::try_from(*i).ok(),
+        _ => None,
+    }
+}
+
+fn dict_i64(dict: &lopdf::Dictionary, key: &[u8]) -> Option<i64> {
+    match dict.get(key) {
+        Ok(lopdf::Object::Integer(i)) => Some(*i),
+        _ => None,
+    }
+}
+
+fn resolve_colorspace_channels(doc: &lopdf::Document, dict: &lopdf::Dictionary) -> Option<(u8, bool)> {
+    let cs_obj = dict.get(b"ColorSpace").ok()?;
+    let resolved = match cs_obj {
+        lopdf::Object::Reference(id) => doc.get_object(*id).ok()?,
+        other => other,
+    };
+    match resolved {
+        lopdf::Object::Name(n) => match n.as_slice() {
+            b"DeviceGray" | b"G" => Some((1, false)),
+            b"DeviceRGB" | b"RGB" => Some((3, false)),
+            b"DeviceCMYK" | b"CMYK" => Some((4, true)),
+            _ => None,
+        },
+        lopdf::Object::Array(arr) if !arr.is_empty() => {
+            if let lopdf::Object::Name(first) = &arr[0] {
+                match first.as_slice() {
+                    b"DeviceGray" | b"CalGray" => Some((1, false)),
+                    b"DeviceRGB" | b"CalRGB" => Some((3, false)),
+                    b"DeviceCMYK" => Some((4, true)),
+                    b"ICCBased" if arr.len() >= 2 => {
+                        let icc_obj = match &arr[1] {
+                            lopdf::Object::Reference(id) => doc.get_object(*id).ok()?,
+                            other => other,
+                        };
+                        if let lopdf::Object::Stream(st) = icc_obj {
+                            let n = dict_u32(&st.dict, b"N")?;
+                            match n {
+                                1 => Some((1, false)),
+                                3 => Some((3, false)),
+                                4 => Some((4, true)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let a = a as i32;
+    let b = b as i32;
+    let c = c as i32;
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+pub fn unfilter_png_predictor(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    bpc: usize,
+) -> Option<Vec<u8>> {
+    let row_bytes = (width * channels * bpc).div_ceil(8);
+    let stride = row_bytes + 1;
+    if data.len() < height * stride {
+        return None;
+    }
+    let bpp = (channels * bpc).div_ceil(8).max(1);
+    let mut out = vec![0u8; height * row_bytes];
+    for y in 0..height {
+        let filter = data[y * stride];
+        let src = &data[y * stride + 1..y * stride + 1 + row_bytes];
+        let row_start = y * row_bytes;
+        for x in 0..row_bytes {
+            let left = if x >= bpp { out[row_start + x - bpp] } else { 0 };
+            let up = if y > 0 { out[(y - 1) * row_bytes + x] } else { 0 };
+            let up_left = if y > 0 && x >= bpp {
+                out[(y - 1) * row_bytes + x - bpp]
+            } else {
+                0
+            };
+            let recon = match filter {
+                0 => src[x],
+                1 => src[x].wrapping_add(left),
+                2 => src[x].wrapping_add(up),
+                3 => src[x].wrapping_add(((left as u16 + up as u16) / 2) as u8),
+                4 => src[x].wrapping_add(paeth_predictor(left, up, up_left)),
+                _ => return None,
+            };
+            out[row_start + x] = recon;
+        }
+    }
+    Some(out)
+}
+
+pub fn build_pnm_image(
+    width: u32,
+    height: u32,
+    channels: u8,
+    is_cmyk: bool,
+    bpc: u8,
+    pixels: &[u8],
+) -> Option<(&'static str, Vec<u8>)> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if bpc == 1 && channels == 1 {
+        let row_bytes = w.div_ceil(8);
+        let needed = row_bytes.checked_mul(h)?;
+        if pixels.len() < needed {
+            return None;
+        }
+        // PDF 1-bit DeviceGray: 0 = black, 1 = white; PBM P4: 1 = black, 0 = white
+        let mut out = format!("P4\n{width} {height}\n").into_bytes();
+        out.extend(pixels[..needed].iter().map(|b| !*b));
+        return Some(("pbm", out));
+    }
+    if bpc != 8 {
+        return None;
+    }
+    match (channels, is_cmyk) {
+        (1, false) => {
+            let needed = w.checked_mul(h)?;
+            if pixels.len() < needed {
+                return None;
+            }
+            let mut out = format!("P5\n{width} {height}\n255\n").into_bytes();
+            out.extend_from_slice(&pixels[..needed]);
+            Some(("pgm", out))
+        }
+        (3, false) => {
+            let needed = w.checked_mul(h)?.checked_mul(3)?;
+            if pixels.len() < needed {
+                return None;
+            }
+            let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+            out.extend_from_slice(&pixels[..needed]);
+            Some(("ppm", out))
+        }
+        (4, true) => {
+            let needed = w.checked_mul(h)?.checked_mul(4)?;
+            if pixels.len() < needed {
+                return None;
+            }
+            let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+            out.reserve(w * h * 3);
+            for chunk in pixels[..needed].chunks_exact(4) {
+                let c = chunk[0] as u32;
+                let m = chunk[1] as u32;
+                let y = chunk[2] as u32;
+                let k = chunk[3] as u32;
+                let r = ((255 - c) * (255 - k)) / 255;
+                let g = ((255 - m) * (255 - k)) / 255;
+                let b = ((255 - y) * (255 - k)) / 255;
+                out.push(r as u8);
+                out.push(g as u8);
+                out.push(b as u8);
+            }
+            Some(("ppm", out))
+        }
+        _ => None,
+    }
+}
+
+pub fn build_ccitt_tiff(
+    width: u32,
+    height: u32,
+    k_param: i64,
+    black_is_1: bool,
+    raw_fax: &[u8],
+) -> Vec<u8> {
+    // Little-endian classic TIFF wrapping raw CCITT Group 3 (K >= 0) or Group 4 (K < 0) strip
+    let compression: u32 = if k_param < 0 { 4 } else { 3 };
+    let photometric: u32 = if black_is_1 { 1 } else { 0 };
+    let num_entries: u16 = 9;
+    let ifd_offset: u32 = 8;
+    let data_offset: u32 = ifd_offset + 2 + (num_entries as u32) * 12 + 4;
+
+    let mut out = Vec::with_capacity(data_offset as usize + raw_fax.len());
+    out.extend_from_slice(b"II"); // little-endian
+    out.extend_from_slice(&42u16.to_le_bytes());
+    out.extend_from_slice(&ifd_offset.to_le_bytes());
+    out.extend_from_slice(&num_entries.to_le_bytes());
+
+    let mut push_tag = |tag: u16, ty: u16, count: u32, val: u32| {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&ty.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+    };
+
+    // Tags must be in ascending numeric order
+    push_tag(256, 4, 1, width); // ImageWidth (LONG)
+    push_tag(257, 4, 1, height); // ImageLength (LONG)
+    push_tag(258, 3, 1, 1); // BitsPerSample = 1 (SHORT)
+    push_tag(259, 3, 1, compression); // Compression: 3=CCITT G3, 4=CCITT G4
+    push_tag(262, 3, 1, photometric); // PhotometricInterpretation
+    push_tag(273, 4, 1, data_offset); // StripOffsets
+    push_tag(277, 3, 1, 1); // SamplesPerPixel = 1
+    push_tag(278, 4, 1, height); // RowsPerStrip
+    push_tag(279, 4, 1, raw_fax.len() as u32); // StripByteCounts
+    out.extend_from_slice(&0u32.to_le_bytes()); // Next IFD = 0
+    out.extend_from_slice(raw_fax);
+    out
+}
+
+fn decode_parms_dict<'a>(
+    doc: &'a lopdf::Document,
+    dict: &'a lopdf::Dictionary,
+) -> Option<&'a lopdf::Dictionary> {
+    let obj = dict.get(b"DecodeParms").ok()?;
+    let resolved = match obj {
+        lopdf::Object::Reference(id) => doc.get_object(*id).ok()?,
+        other => other,
+    };
+    match resolved {
+        lopdf::Object::Dictionary(d) => Some(d),
+        lopdf::Object::Array(arr) => arr.first().and_then(|item| {
+            let item = match item {
+                lopdf::Object::Reference(id) => doc.get_object(*id).ok()?,
+                other => other,
+            };
+            item.as_dict().ok()
+        }),
+        _ => None,
+    }
+}
+
+fn extract_image_stream_to_file(
+    doc: &lopdf::Document,
+    stream: &lopdf::Stream,
+    out_dir: &Path,
+    stem: &str,
+) -> Option<PathBuf> {
+    if matches!(stream.dict.get(b"ImageMask"), Ok(lopdf::Object::Boolean(true))) {
+        return None;
+    }
+    let width = dict_u32(&stream.dict, b"Width")?;
+    let height = dict_u32(&stream.dict, b"Height")?;
+    if width < 32 || height < 32 {
+        return None;
+    }
+
+    let filters = filter_names(&stream.dict);
+    let last_filter = filters.last().map(|s| s.as_str()).unwrap_or("");
+
+    match last_filter {
+        "DCTDecode" => {
+            // If wrapped in FlateDecode -> DCTDecode, decompress Flate first; otherwise raw content is JPEG.
+            let jpeg_bytes = if filters.len() == 1 {
+                stream.content.clone()
+            } else {
+                stream.decompressed_content().ok()?
+            };
+            if jpeg_bytes.len() < 4 {
+                return None;
+            }
+            let path = out_dir.join(format!("{stem}.jpg"));
+            fs::write(&path, jpeg_bytes).ok()?;
+            Some(path)
+        }
+        "JPXDecode" => {
+            let jp2_bytes = if filters.len() == 1 {
+                stream.content.clone()
+            } else {
+                stream.decompressed_content().ok()?
+            };
+            let path = out_dir.join(format!("{stem}.jp2"));
+            fs::write(&path, jp2_bytes).ok()?;
+            Some(path)
+        }
+        "CCITTFaxDecode" => {
+            let fax_bytes = if filters.len() == 1 {
+                stream.content.clone()
+            } else {
+                return None;
+            };
+            let parms = decode_parms_dict(doc, &stream.dict);
+            let k_param = parms.and_then(|p| dict_i64(p, b"K")).unwrap_or(0);
+            let black_is_1 = parms
+                .and_then(|p| match p.get(b"BlackIs1") {
+                    Ok(lopdf::Object::Boolean(b)) => Some(*b),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            let tiff = build_ccitt_tiff(width, height, k_param, black_is_1, &fax_bytes);
+            let path = out_dir.join(format!("{stem}.tif"));
+            fs::write(&path, tiff).ok()?;
+            Some(path)
+        }
+        "FlateDecode" | "" => {
+            let bpc = dict_u32(&stream.dict, b"BitsPerComponent").unwrap_or(8) as u8;
+            let (channels, is_cmyk) = resolve_colorspace_channels(doc, &stream.dict)?;
+            let mut raw = if last_filter == "FlateDecode" {
+                stream.decompressed_content().ok()?
+            } else {
+                stream.content.clone()
+            };
+            let predictor = decode_parms_dict(doc, &stream.dict)
+                .and_then(|p| dict_i64(p, b"Predictor"))
+                .unwrap_or(1);
+            if (10..=15).contains(&predictor) {
+                raw = unfilter_png_predictor(
+                    &raw,
+                    width as usize,
+                    height as usize,
+                    channels as usize,
+                    bpc as usize,
+                )?;
+            } else if predictor > 1 {
+                // TIFF Predictor 2 or unsupported predictor — skip cleanly for OS renderer fallback
+                return None;
+            }
+            let (ext, bytes) = build_pnm_image(width, height, channels, is_cmyk, bpc, &raw)?;
+            let path = out_dir.join(format!("{stem}.{ext}"));
+            fs::write(&path, bytes).ok()?;
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+fn collect_xobject_images_from_resources(
+    doc: &lopdf::Document,
+    resources: &lopdf::Dictionary,
+    out_dir: &Path,
+    page_num: u32,
+    counter: &mut usize,
+    visited: &mut std::collections::HashSet<lopdf::ObjectId>,
+    out_files: &mut Vec<PathBuf>,
+    found_any_image: &mut bool,
+) {
+    let Ok(xobj_raw) = resources.get(b"XObject") else {
+        return;
+    };
+    let xobj_dict = match xobj_raw {
+        lopdf::Object::Reference(id) => match doc.get_object(*id) {
+            Ok(lopdf::Object::Dictionary(d)) => d,
+            _ => return,
+        },
+        lopdf::Object::Dictionary(d) => d,
+        _ => return,
+    };
+
+    for (_name, entry) in xobj_dict.iter() {
+        let stream = match entry {
+            lopdf::Object::Reference(id) => {
+                if !visited.insert(*id) {
+                    continue;
+                }
+                match doc.get_object(*id) {
+                    Ok(lopdf::Object::Stream(s)) => s,
+                    _ => continue,
+                }
+            }
+            lopdf::Object::Stream(s) => s,
+            _ => continue,
+        };
+
+        let subtype = match stream.dict.get(b"Subtype") {
+            Ok(lopdf::Object::Name(n)) => n.as_slice(),
+            _ => continue,
+        };
+
+        if subtype == b"Image" {
+            *found_any_image = true;
+            *counter += 1;
+            let stem = format!("p{page_num:03}_img{:03}", *counter);
+            if let Some(file) = extract_image_stream_to_file(doc, stream, out_dir, &stem) {
+                out_files.push(file);
+            }
+        } else if subtype == b"Form" {
+            if let Ok(form_res_raw) = stream.dict.get(b"Resources") {
+                let form_res = match form_res_raw {
+                    lopdf::Object::Reference(id) => doc.get_object(*id).ok().and_then(|o| o.as_dict().ok()),
+                    lopdf::Object::Dictionary(d) => Some(d),
+                    _ => None,
+                };
+                if let Some(res_dict) = form_res {
+                    collect_xobject_images_from_resources(
+                        doc,
+                        res_dict,
+                        out_dir,
+                        page_num,
+                        counter,
+                        visited,
+                        out_files,
+                        found_any_image,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub fn extract_pdf_page_images(
+    doc: &lopdf::Document,
+    page_id: lopdf::ObjectId,
+    page_num: u32,
+    out_dir: &Path,
+) -> (Vec<PathBuf>, bool) {
+    let mut out_files = Vec::new();
+    let mut found_any_image = false;
+    let mut counter = 0usize;
+    let mut visited = std::collections::HashSet::new();
+    if let Ok((inline_res, ref_ids)) = doc.get_page_resources(page_id) {
+        if let Some(resources) = inline_res {
+            collect_xobject_images_from_resources(
+                doc,
+                resources,
+                out_dir,
+                page_num,
+                &mut counter,
+                &mut visited,
+                &mut out_files,
+                &mut found_any_image,
+            );
+        }
+        for res_id in ref_ids {
+            if let Ok(lopdf::Object::Dictionary(resources)) = doc.get_object(res_id) {
+                collect_xobject_images_from_resources(
+                    doc,
+                    resources,
+                    out_dir,
+                    page_num,
+                    &mut counter,
+                    &mut visited,
+                    &mut out_files,
+                    &mut found_any_image,
+                );
+            }
+        }
+    }
+    (out_files, found_any_image)
+}
+
+fn collect_sorted_pngs(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("png"))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn render_pdf_pages_with_pdftoppm(pdf_path: &Path, out_dir: &Path) -> Vec<PathBuf> {
+    let prefix = out_dir.join("page");
+    let mut cmd = Command::new("pdftoppm");
+    cmd.arg("-png")
+        .arg("-r")
+        .arg("200")
+        .arg("-l")
+        .arg(MAX_PDF_OCR_PAGES.to_string())
+        .arg(pdf_path)
+        .arg(&prefix);
+    configure_command(&mut cmd);
+    match cmd.output() {
+        Ok(out) if out.status.success() => collect_sorted_pngs(out_dir),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn render_pdf_pages_windows_winrt(pdf_path: &Path, out_dir: &Path) -> Vec<PathBuf> {
+    // Uses Windows 10/11 built-in Windows.Data.Pdf.PdfDocument (no external tools required).
+    // Paths are passed via environment variables to avoid any quoting or injection issues.
+    let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+})[0]
+function AwaitOp($op, $resultType) {
+  $task = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
+  $task.Wait() | Out-Null
+  return $task.Result
+}
+function AwaitAction($act) {
+  $task = $asTaskAction.Invoke($null, @($act))
+  $task.Wait() | Out-Null
+}
+[Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null
+[Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null
+[Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null
+[Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime] | Out-Null
+$pdfPath = $env:LOKDOK_PDF_PATH
+$outDir = $env:LOKDOK_OUT_DIR
+$maxPages = [int]$env:LOKDOK_MAX_PAGES
+$file = AwaitOp ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath)) ([Windows.Storage.StorageFile])
+$pdf = AwaitOp ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+$count = [Math]::Min([int]$pdf.PageCount, $maxPages)
+for ($i = 0; $i -lt $count; $i++) {
+  $page = $pdf.GetPage($i)
+  $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+  $opts.DestinationWidth = [uint32]([Math]::Max(1200, [Math]::Round($page.Size.Width * 2.2)))
+  $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+  AwaitAction ($page.RenderToStreamAsync($stream, $opts))
+  $stream.Seek(0)
+  $reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0))
+  $size = [uint32]$stream.Size
+  AwaitOp ($reader.LoadAsync($size)) ([uint32]) | Out-Null
+  $bytes = New-Object byte[] $size
+  $reader.ReadBytes($bytes)
+  $outFile = Join-Path $outDir ("page-{0:D3}.png" -f ($i + 1))
+  [System.IO.File]::WriteAllBytes($outFile, $bytes)
+  $reader.Dispose()
+  $stream.Dispose()
+  $page.Dispose()
+}
+"#;
+
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        ps_script,
+    ])
+    .env("LOKDOK_PDF_PATH", pdf_path)
+    .env("LOKDOK_OUT_DIR", out_dir)
+    .env("LOKDOK_MAX_PAGES", MAX_PDF_OCR_PAGES.to_string());
+    configure_command(&mut cmd);
+
+    match cmd.output() {
+        Ok(out) if out.status.success() => collect_sorted_pngs(out_dir),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if !err.is_empty() {
+                crate::logging::append_global(
+                    "WARN",
+                    &format!("Windows PDF-Renderer (WinRT) fehlgeschlagen: {err}"),
+                );
+            }
+            Vec::new()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+fn render_pdf_pages_os(pdf_path: &Path, out_dir: &Path) -> Vec<PathBuf> {
+    let via_poppler = render_pdf_pages_with_pdftoppm(pdf_path, out_dir);
+    if !via_poppler.is_empty() {
+        return via_poppler;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return render_pdf_pages_windows_winrt(pdf_path, out_dir);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+fn ocr_image_files(files: &[PathBuf], runtime: &OcrRuntime) -> (Vec<String>, Option<String>) {
+    let mut texts = Vec::new();
+    let mut first_error: Option<String> = None;
+    for img in files {
+        let (text, status) = ocr_image(img, runtime);
+        if status == "erledigt" && !text.trim().is_empty() {
+            texts.push(text.trim().to_string());
+        } else if status.starts_with("fehler:") && first_error.is_none() {
+            first_error = Some(status);
+        }
+    }
+    (texts, first_error)
+}
+
+fn extract_pdf_text(path: &Path, runtime: &OcrRuntime) -> (String, String) {
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string());
-    let doc = match lopdf::Document::load(path) {
-        Ok(d) => d,
+
+    let mut page_texts: Vec<String> = Vec::new();
+    let mut pages_needing_ocr: Vec<(u32, lopdf::ObjectId)> = Vec::new();
+    let mut any_page_ok = false;
+    let mut load_err: Option<String> = None;
+    let mut page_err: Option<String> = None;
+    let mut found_embedded_image = false;
+    let mut ocr_err: Option<String> = None;
+
+    let loaded_doc = match lopdf::Document::load(path) {
+        Ok(d) => Some(d),
         Err(e) => {
-            let msg = format!("fehler: PDF-Textextraktion fehlgeschlagen ({e})");
+            load_err = Some(e.to_string());
             crate::logging::append_global(
-                "ERROR",
-                &format!("PDF-Textextraktion fehlgeschlagen für {file_name}: {e}"),
+                "WARN",
+                &format!("PDF-Struktur mit lopdf nicht lesbar für {file_name}: {e}"),
             );
-            return (String::new(), msg);
+            None
         }
     };
 
-    let pages = doc.get_pages();
-    if pages.is_empty() {
-        crate::logging::append_global(
-            "WARN",
-            &format!("PDF ohne Seiten / Text: {file_name} (kein eingebetteter Text)"),
-        );
-        return (String::new(), "kein_text".to_string());
-    }
+    if let Some(doc) = &loaded_doc {
+        let pages = doc.get_pages();
+        if pages.is_empty() {
+            crate::logging::append_global(
+                "WARN",
+                &format!("PDF ohne Seiten / Text: {file_name}"),
+            );
+            return (String::new(), "kein_text".to_string());
+        }
 
-    let mut page_texts = Vec::new();
-    let mut any_page_ok = false;
-    let mut last_err: Option<String> = None;
-
-    for &page_num in pages.keys() {
-        match doc.extract_text(&[page_num]) {
-            Ok(raw) => {
-                any_page_ok = true;
-                let cleaned = raw.replace('\u{000c}', "").trim().to_string();
-                if !cleaned.is_empty() {
-                    page_texts.push(cleaned);
+        // Layer 1: Extract embedded text layer per page (BTreeMap keeps ascending page order)
+        for (&page_num, &page_id) in &pages {
+            match doc.extract_text(&[page_num]) {
+                Ok(raw) => {
+                    any_page_ok = true;
+                    let cleaned = raw.replace('\u{000c}', "").trim().to_string();
+                    if !cleaned.is_empty() {
+                        page_texts.push(cleaned);
+                    } else if pages_needing_ocr.len() < MAX_PDF_OCR_PAGES {
+                        pages_needing_ocr.push((page_num, page_id));
+                    }
+                }
+                Err(e) => {
+                    page_err = Some(e.to_string());
+                    if pages_needing_ocr.len() < MAX_PDF_OCR_PAGES {
+                        pages_needing_ocr.push((page_num, page_id));
+                    }
+                    crate::logging::append_global(
+                        "WARN",
+                        &format!("PDF-Textextraktion Seite {page_num} für {file_name}: {e}"),
+                    );
                 }
             }
-            Err(e) => {
-                last_err = Some(e.to_string());
-                crate::logging::append_global(
-                    "WARN",
-                    &format!("PDF-Textextraktion Seite {page_num} für {file_name}: {e}"),
-                );
+        }
+
+        // Layer 2: Extract embedded raster scan images from pages without text and run Tesseract OCR
+        if !pages_needing_ocr.is_empty() {
+            if let Ok(tmp) = TempDirGuard::new("pdf-img") {
+                let mut extracted_files = Vec::new();
+                for &(page_num, page_id) in &pages_needing_ocr {
+                    let (files, has_img) = extract_pdf_page_images(doc, page_id, page_num, tmp.path());
+                    if has_img {
+                        found_embedded_image = true;
+                    }
+                    extracted_files.extend(files);
+                }
+                if !extracted_files.is_empty() && runtime.binary.is_some() {
+                    let (ocr_parts, err) = ocr_image_files(&extracted_files, runtime);
+                    if !ocr_parts.is_empty() {
+                        crate::logging::append_global(
+                            "INFO",
+                            &format!(
+                                "PDF-OCR (eingebettete Scan-Bilder) erfolgreich für {file_name}: {} Seite(n)/Bild(er) ausgelesen",
+                                ocr_parts.len()
+                            ),
+                        );
+                        page_texts.extend(ocr_parts);
+                    }
+                    if ocr_err.is_none() {
+                        ocr_err = err;
+                    }
+                }
+            }
+        }
+    }
+
+    // Layer 3: If still empty (e.g. vector outlines, JBIG2, unsupported filter, or lopdf load failure),
+    // render pages via pdftoppm or Windows built-in WinRT PdfDocument and run Tesseract OCR.
+    if page_texts.is_empty() && runtime.binary.is_some() {
+        if let Ok(tmp) = TempDirGuard::new("pdf-render") {
+            let rendered = render_pdf_pages_os(path, tmp.path());
+            if !rendered.is_empty() {
+                let (ocr_parts, err) = ocr_image_files(&rendered, runtime);
+                if !ocr_parts.is_empty() {
+                    crate::logging::append_global(
+                        "INFO",
+                        &format!(
+                            "PDF-OCR (Seiten-Rendering) erfolgreich für {file_name}: {} Seite(n) ausgelesen",
+                            ocr_parts.len()
+                        ),
+                    );
+                    page_texts.extend(ocr_parts);
+                }
+                if ocr_err.is_none() {
+                    ocr_err = err;
+                }
             }
         }
     }
@@ -366,8 +1081,27 @@ fn extract_pdf_text(path: &Path) -> (String, String) {
         return (combined, "erledigt".to_string());
     }
 
+    if found_embedded_image && runtime.binary.is_none() {
+        let msg = "fehler: Tesseract OCR nicht installiert (für gescannte PDFs)".to_string();
+        crate::logging::append_global("WARN", &format!("PDF-OCR für {file_name}: {msg}"));
+        return (String::new(), msg);
+    }
+
+    if let Some(err) = ocr_err {
+        return (String::new(), err);
+    }
+
+    if let Some(err) = load_err {
+        let msg = format!("fehler: PDF-Textextraktion fehlgeschlagen ({err})");
+        crate::logging::append_global(
+            "ERROR",
+            &format!("PDF-Textextraktion fehlgeschlagen für {file_name}: {err}"),
+        );
+        return (String::new(), msg);
+    }
+
     if !any_page_ok {
-        if let Some(err) = last_err {
+        if let Some(err) = page_err {
             let msg = format!("fehler: PDF-Textextraktion fehlgeschlagen ({err})");
             crate::logging::append_global(
                 "ERROR",
@@ -380,7 +1114,7 @@ fn extract_pdf_text(path: &Path) -> (String, String) {
     crate::logging::append_global(
         "WARN",
         &format!(
-            "PDF ohne eingebetteten Text: {file_name} (z. B. gescanntes PDF – kein Text extrahierbar)"
+            "PDF ohne erkennbaren Text: {file_name} (kein eingebetteter Text und kein OCR-Text erkannt)"
         ),
     );
     (String::new(), "kein_text".to_string())
@@ -1117,6 +1851,141 @@ mod tests {
         let (hex, mime) = inspect_magic_header(&bin);
         assert_eq!(hex, "99 AA BB CC 00 FF");
         assert!(mime.contains("application/octet-stream"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_pnm_and_ccitt_tiff_and_unfilters_png_predictor() {
+        // 2x1 RGB P6
+        let (ext, ppm) = build_pnm_image(2, 1, 3, false, 8, &[255, 0, 0, 0, 255, 0]).unwrap();
+        assert_eq!(ext, "ppm");
+        assert!(ppm.starts_with(b"P6\n2 1\n255\n"));
+        assert_eq!(&ppm[ppm.len() - 6..], &[255, 0, 0, 0, 255, 0]);
+
+        // 2x1 Gray P5
+        let (ext, pgm) = build_pnm_image(2, 1, 1, false, 8, &[10, 200]).unwrap();
+        assert_eq!(ext, "pgm");
+        assert!(pgm.starts_with(b"P5\n2 1\n255\n"));
+
+        // 8x1 1-bit PBM P4 (PDF 0=black -> inverted to PBM 1=black)
+        let (ext, pbm) = build_pnm_image(8, 1, 1, false, 1, &[0b0000_1111]).unwrap();
+        assert_eq!(ext, "pbm");
+        assert!(pbm.starts_with(b"P4\n8 1\n"));
+        assert_eq!(*pbm.last().unwrap(), 0b1111_0000);
+
+        // 1x1 CMYK (pure black K=255 -> RGB 0,0,0)
+        let (ext, cmyk_ppm) = build_pnm_image(1, 1, 4, true, 8, &[0, 0, 0, 255]).unwrap();
+        assert_eq!(ext, "ppm");
+        assert_eq!(&cmyk_ppm[cmyk_ppm.len() - 3..], &[0, 0, 0]);
+
+        // CCITT Group 4 TIFF wrapper (K = -1 -> compression 4)
+        let tiff = build_ccitt_tiff(100, 50, -1, false, &[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(&tiff[..4], b"II\x2A\x00");
+        assert_eq!(&tiff[tiff.len() - 4..], &[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        // PNG Sub filter (filter byte 1) on 3x1 grayscale: [1, 10, 5, 2] -> [10, 15, 17]
+        let unfiltered = unfilter_png_predictor(&[1, 10, 5, 2], 3, 1, 1, 8).unwrap();
+        assert_eq!(unfiltered, vec![10, 15, 17]);
+    }
+
+    #[test]
+    fn extracts_embedded_scan_images_from_scanned_pdf() {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let dir = std::env::temp_dir().join(format!("lokdok-ocr-scan-pdf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+
+        // Embedded DCTDecode (JPEG) XObject 40x40
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0xFF, 0xD9];
+        let jpeg_stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 40,
+                "Height" => 40,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            fake_jpeg.clone(),
+        );
+        let jpeg_id = doc.add_object(jpeg_stream);
+
+        // Embedded raw uncompressed 32x32 RGB XObject
+        let raw_rgb = vec![128u8; 32 * 32 * 3];
+        let raw_stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 32,
+                "Height" => 32,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            raw_rgb,
+        );
+        let raw_id = doc.add_object(raw_stream);
+
+        let resources_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! {
+                "Im0" => jpeg_id,
+                "Im1" => raw_id,
+            }
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"q 100 0 0 100 0 0 cm /Im0 Do Q".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let pdf_path = dir.join("gescannt.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        // Direct image extraction check
+        let out_dir = dir.join("extracted");
+        fs::create_dir_all(&out_dir).unwrap();
+        let reloaded = Document::load(&pdf_path).unwrap();
+        let first_page_id = *reloaded.get_pages().values().next().unwrap();
+        let (files, found_img) = extract_pdf_page_images(&reloaded, first_page_id, 1, &out_dir);
+        assert!(found_img);
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|p| p.extension().and_then(|e| e.to_str()) == Some("jpg")));
+        assert!(files.iter().any(|p| p.extension().and_then(|e| e.to_str()) == Some("ppm")));
+
+        // Without Tesseract installed, scanned PDF reports actionable Tesseract error instead of silent kein_text
+        let no_tess = OcrRuntime {
+            binary: None,
+            source: "missing".to_string(),
+            tessdata_dir: None,
+            version: String::new(),
+        };
+        let (text, status) = extract_text_with_runtime(&pdf_path, "pdf", &no_tess);
+        assert!(text.is_empty());
+        assert!(
+            status.starts_with("fehler: Tesseract OCR nicht installiert"),
+            "Unexpected status for scanned PDF without Tesseract: {status}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

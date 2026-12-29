@@ -2,11 +2,14 @@ use serde_json::{json, Map, Value};
 use std::time::Duration;
 
 const CHAT_COMPLETIONS_URL: &str = "https://api.mistral.ai/v1/chat/completions";
+const OCR_URL: &str = "https://api.mistral.ai/v1/ocr";
 // Use Mistral's official GA alias for Mistral Small 4 (fast, cost-effective, natively multimodal / Vision-capable).
 // Previously `mistral-large-4` always returned chunked reasoning arrays (`[{type:"thinking"},{type:"text"}]`)
 // which failed string-only extraction; `extract_message_text` now supports both formats.
 pub const MODEL: &str = "mistral-small-latest";
+pub const OCR_MODEL: &str = "mistral-ocr-latest";
 pub const MAX_VISION_IMAGE_BYTES: usize = 8 * 1024 * 1024; // 8 MB guard against OOM / API limits
+pub const MAX_OCR_PDF_BYTES: usize = 25 * 1024 * 1024; // 25 MB guard for Mistral PDF OCR
 const MAX_INPUT_CHARS: usize = 40_000;
 const MAX_VISION_OCR_CHARS: usize = 12_000;
 const MAX_ERROR_BODY_CHARS: usize = 500;
@@ -547,6 +550,113 @@ pub fn generate(api_key: &str, task: &str, text: &str) -> Result<String, String>
     send_chat_request(key, task, &body, Duration::from_secs(60))
 }
 
+pub fn build_pdf_ocr_request(pdf_bytes: &[u8]) -> Value {
+    let encoded = crate::viewer::encode_base64(pdf_bytes);
+    let data_url = format!("data:application/pdf;base64,{encoded}");
+    json!({
+        "model": OCR_MODEL,
+        "document": {
+            "type": "document_url",
+            "document_url": data_url
+        }
+    })
+}
+
+pub fn extract_ocr_markdown(value: &Value) -> Result<String, String> {
+    let pages = value["pages"]
+        .as_array()
+        .ok_or_else(|| "Mistral OCR Antwort enthält keine Seiten ('pages').".to_string())?;
+    let mut parts = Vec::new();
+    for page in pages {
+        if let Some(md) = page["markdown"].as_str() {
+            let trimmed = md.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+    }
+    let joined = parts.join("\n\n").trim().to_string();
+    if joined.is_empty() {
+        return Err("Mistral OCR erkannte keinen Text im PDF.".to_string());
+    }
+    Ok(joined)
+}
+
+pub fn ocr_pdf(api_key: &str, file_name: &str, pdf_bytes: &[u8]) -> Result<String, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        let msg = "Kein Mistral-API-Schlüssel hinterlegt.".to_string();
+        log_error(&format!("Mistral OCR ({file_name}): {msg}"));
+        return Err(msg);
+    }
+    if pdf_bytes.is_empty() {
+        return Err("PDF-Datei ist leer.".to_string());
+    }
+    if pdf_bytes.len() > MAX_OCR_PDF_BYTES {
+        return Err(format!(
+            "PDF ist zu groß für Mistral OCR ({} Bytes, Limit {} Bytes)",
+            pdf_bytes.len(),
+            MAX_OCR_PDF_BYTES
+        ));
+    }
+
+    let body = build_pdf_ocr_request(pdf_bytes);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent(format!("Gideons-LokDok/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| {
+            let msg = format!("HTTP-Client-Fehler: {e}");
+            log_error(&format!("Mistral OCR ({file_name}, {OCR_MODEL}): {msg}"));
+            msg
+        })?;
+
+    let response = client
+        .post(OCR_URL)
+        .bearer_auth(key)
+        .json(&body)
+        .send()
+        .map_err(|e| {
+            let msg = format!("Netzwerkfehler: {e}");
+            log_error(&format!("Mistral OCR ({file_name}, {OCR_MODEL}): {msg}"));
+            msg
+        })?;
+
+    let status = response.status();
+    let raw_body = response.text().map_err(|e| {
+        let msg = format!("Antwortkörper nicht lesbar (HTTP {status}): {e}");
+        log_error(&format!("Mistral OCR ({file_name}, {OCR_MODEL}): {msg}"));
+        msg
+    })?;
+
+    if !status.is_success() {
+        let msg = format_api_error(status, &raw_body);
+        log_error(&format!("Mistral OCR ({file_name}, {OCR_MODEL}): {msg}"));
+        return Err(msg);
+    }
+
+    let value: Value = serde_json::from_str(&raw_body).map_err(|e| {
+        let snippet = crate::logging::redact_secrets(&truncate_chars(raw_body.trim(), 300));
+        let msg = format!("Mistral OCR Antwort nicht als JSON lesbar (HTTP {status}): {e}");
+        log_error(&format!(
+            "Mistral OCR ({file_name}, {OCR_MODEL}): {msg} | Body: {snippet}"
+        ));
+        msg
+    })?;
+
+    let extracted = extract_ocr_markdown(&value).map_err(|msg| {
+        log_error(&format!("Mistral OCR ({file_name}, {OCR_MODEL}): {msg}"));
+        msg
+    })?;
+
+    log_info(&format!(
+        "Mistral OCR erfolgreich für '{}': {} Zeichen extrahiert ({OCR_MODEL})",
+        file_name,
+        extracted.chars().count()
+    ));
+    Ok(extracted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,6 +915,40 @@ mod tests {
         assert!(generate("   ", "analyze", "Hallo").is_err());
         assert!(analyze_document("   ", "a.txt", "text", "Hallo").is_err());
         assert!(analyze_image("   ", "a.png", "image/png", b"abc", "").is_err());
+        assert!(ocr_pdf("   ", "a.pdf", b"%PDF-1.4").is_err());
+        assert!(ocr_pdf("dummy-key", "a.pdf", &[]).is_err());
         assert!(generate("dummy-key", "unknown", "Hallo").is_err());
+    }
+
+    #[test]
+    fn builds_and_parses_mistral_pdf_ocr_payloads() {
+        let sample_pdf = b"%PDF-1.4\n%test";
+        let req = build_pdf_ocr_request(sample_pdf);
+        assert_eq!(req["model"], OCR_MODEL);
+        assert_eq!(req["document"]["type"], "document_url");
+        assert_eq!(
+            req["document"]["document_url"].as_str().unwrap(),
+            format!(
+                "data:application/pdf;base64,{}",
+                crate::viewer::encode_base64(sample_pdf)
+            )
+        );
+
+        let resp = json!({
+            "pages": [
+                { "index": 0, "markdown": "  # Rechnung RE-2026-01\nBetrag: 199,00 EUR  " },
+                { "index": 1, "markdown": "   " },
+                { "index": 2, "markdown": "IBAN: DE89370400440532013000" }
+            ]
+        });
+        let md = extract_ocr_markdown(&resp).unwrap();
+        assert_eq!(
+            md,
+            "# Rechnung RE-2026-01\nBetrag: 199,00 EUR\n\nIBAN: DE89370400440532013000"
+        );
+
+        assert!(extract_ocr_markdown(&json!({ "pages": [] })).is_err());
+        assert!(extract_ocr_markdown(&json!({ "pages": [{ "markdown": "   " }] })).is_err());
+        assert!(extract_ocr_markdown(&json!({})).is_err());
     }
 }

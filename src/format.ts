@@ -180,7 +180,7 @@ export function ocrStatusMeta(status: string, textLen?: number): OcrMeta {
       label: "Kein Text erkannt",
       tone: "warn",
       detail:
-        "Im Dokument wurde kein direkt lesbarer Text gefunden (z. B. reines Foto, Grafik oder gescanntes PDF). Mistral KI Vision kann Bilder trotzdem beschreiben und taggen.",
+        "Im Dokument wurde lokal kein lesbarer Text gefunden (z. B. reines Foto oder schwer lesbarer Scan). Bilder werden per Mistral Vision beschrieben; bei PDFs kannst du „OCR neu ausführen“ nutzen oder die Mistral KI-Queue starten (nutzt automatisch Mistral OCR).",
     };
   }
   if (status === "uebersprungen") {
@@ -188,7 +188,7 @@ export function ocrStatusMeta(status: string, textLen?: number): OcrMeta {
       label: "Kein OCR",
       tone: "muted",
       detail:
-        "Für dieses Dateiformat wird aktuell kein automatisches OCR durchgeführt. Die Datei wurde trotzdem importiert, getaggt und im Format-Protokoll vermerkt.",
+        "Für diese Datei wurde noch kein automatisches OCR durchgeführt. Bei PDFs kannst du „OCR neu ausführen“ direkt im Inspektor oder in den Einstellungen starten.",
     };
   }
   if (status.startsWith("fehler:")) {
